@@ -218,8 +218,8 @@ With Git available, only the final diff supplies evidence for changed code.
 
 | Rule | Default | Fires when |
 | --- | --- | --- |
-| WC601 unbacked-claim | warning | the expected change is absent or the most recent test run predates an edit |
-| WC602 contradicted-claim | error | the report conflicts with a test result, a task with no recognized test run, a broken caller or a new package in a requirements file |
+| WC601 unbacked-claim | warning | the expected change is absent or the most recent test, ruff or mypy run predates an edit |
+| WC602 contradicted-claim | error | the report conflicts with a test, ruff or mypy result, a task with no recognized run of them, a broken caller or a new package in a requirements file |
 
 `CheckResult.claim_verdicts` carries the evidence for each claim. Text, Markdown and
 JSON expose those verdicts independently of the findings that set the exit code.

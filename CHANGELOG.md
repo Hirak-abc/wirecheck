@@ -37,6 +37,8 @@
 - A normal comment no longer backs the claim that docstrings were added (#207).
 - Claims about more kinds of files are checked, such as `.vue`, `.svelte`, `.ipynb`, `.tf`, `.csv` and `.env.example`
   (#224).
+- Claims such as "ruff passes", "mypy is clean" or "no type errors" are compared with the session: did the tool run
+  after the last edit, and did it report errors (#274)?
 
 Thanks to @osamaPY, @moaedsamer, @Viraj-Anand, @KaranDev316, @om-kulkarni1281 and @IamWasee for these pull requests.
 

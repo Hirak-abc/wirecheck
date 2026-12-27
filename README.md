@@ -156,6 +156,9 @@ The Claude Code hook compares the claim with what ran in the session.
 | No test command ran at all | `contradicted` | blocks |
 | A subagent, an unknown script or cut-off output | `unknown` | none |
 
+"ruff passes", "`mypy` is clean", "lint passes" and "no type errors" are compared with the session in the same way.
+Other linters and type checkers give `unknown`, and so does a run on single files.
+
 It sees one session log. An edit made in your editor or a custom wrapper can escape it.
 Other claims ("added tests", "created `retry.py`", "no breaking changes") are checked against the diff with
 `wirecheck check --report summary.md`.

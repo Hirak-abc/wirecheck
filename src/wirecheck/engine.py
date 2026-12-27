@@ -154,7 +154,7 @@ def _check_claims(
     ev.broken_callers = [f for f in findings if f.rule in ("WC202", "WC203")]
     if transcript is not None:
         try:
-            final, edits, ev.test_runs = claims.read_transcript(transcript)
+            final, edits, ev.test_runs, ev.check_runs = claims.read_task(transcript)
         except OSError as exc:
             raise ValueError(f"cannot read transcript {transcript}: {exc}") from exc
         if report is None:
