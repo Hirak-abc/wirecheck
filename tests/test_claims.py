@@ -159,10 +159,430 @@ def test_held_out_false_alarm_patterns_stay_silent():
     assert kinds(msg) == [("file", "add", "docs/memory.md")]
 
 
+def _dep_claims(message: str) -> list[tuple[str, str, str, str]]:
+    return [(c.kind, c.verb, c.target, c.target2) for c in C.extract_claims(message) if c.kind == "dependency"]
+
+
+@pytest.mark.parametrize(
+    "message, expected",
+    [
+        ("Upgraded django to 5.0", [("dependency", "upgrade", "django", "5.0")]),
+        ("Upgrade django to 5.0.", [("dependency", "upgrade", "django", "5.0")]),
+        ("Pinned requests to 2.31", [("dependency", "pin", "requests", "2.31")]),
+        ("Pin requests to 2.31", [("dependency", "pin", "requests", "2.31")]),
+        ("Updated `pydantic` to `2.8`", [("dependency", "update", "pydantic", "2.8")]),
+        ("Update requests to v2.31.0", [("dependency", "update", "requests", "2.31.0")]),
+        ("Bumped flask from 2.3 to 3.0", [("dependency", "upgrade", "flask", "3.0")]),
+        ("Upgraded django from 4.2 to 5.0", [("dependency", "upgrade", "django", "5.0")]),
+        ("Upgraded django from 4.2 to 5.0 after testing", [("dependency", "upgrade", "django", "5.0")]),
+        ("Upgraded Django to 5.0", [("dependency", "upgrade", "Django", "5.0")]),
+        ("Updated `scikit_learn` from `1.4` to `1.5.0`", [("dependency", "update", "scikit_learn", "1.5.0")]),
+        ("Downgraded numpy to 1.26", [("dependency", "downgrade", "numpy", "1.26")]),
+        ("Upgraded @types/node to 20.11.0", [("dependency", "upgrade", "@types/node", "20.11.0")]),
+        ("Upgraded zope.interface to 6.1", [("dependency", "upgrade", "zope.interface", "6.1")]),
+        (
+            "Upgraded github.com/gin-gonic/gin to 1.9.1",
+            [("dependency", "upgrade", "github.com/gin-gonic/gin", "1.9.1")],
+        ),
+        ("Upgraded django to 5.0-rc.1.", [("dependency", "upgrade", "django", "5.0-rc.1")]),
+        (
+            "Updated django to 5.0 and pinned requests to 2.31",
+            [("dependency", "update", "django", "5.0"), ("dependency", "pin", "requests", "2.31")],
+        ),
+        (
+            "Updated django to 5.0 and did not pin requests to 2.31",
+            [("dependency", "update", "django", "5.0")],
+        ),
+        (
+            "Updated django to 5.0 but don't pin requests to 2.31",
+            [("dependency", "update", "django", "5.0")],
+        ),
+        # Legitimate package names that share words with metrics / short uppercase names.
+        ("Upgraded coverage to 7.6", [("dependency", "upgrade", "coverage", "7.6")]),
+        ("Upgraded PIL to 10.4", [("dependency", "upgrade", "PIL", "10.4")]),
+        ("Upgraded django to 5.0. Bumped django to 5.0.", [("dependency", "upgrade", "django", "5.0")]),
+    ],
+)
+def test_extracts_dependency_version_claims(message, expected):
+    assert _dep_claims(message) == expected
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        # Project-version claims belong to #273, not #338.
+        "Bumped the version to 1.2.0",
+        "Bumped version to 1.2.0",
+        "Updated package version to 1.2.0",
+        "Updated project to 1.2.0",
+        "Updated app to 2.0",
+        # Non-package nouns / constants / percentages / filenames / runtimes.
+        "Bumped temperature to 0.7",
+        "Updated MAX_RETRY to 2.5",
+        "Updated coverage to 95.5%",
+        "Updated timeout to 5.0",
+        "Updated threshold to 0.8",
+        "Updated `app.py` to 2.0",
+        "Updated `config.toml` to 1.2",
+        "Upgraded src/config to 2.0",
+        "Upgraded python to 3.12",
+        # Negations, plans, and unchecked checklist items.
+        "Will upgrade django to 5.0",
+        "Didn't upgrade django to 5.0",
+        "Did not upgrade django to 5.0 or pin requests to 2.31",
+        "Should pin requests to 2.31",
+        "- [ ] Upgraded django to 5.0",
+    ],
+)
+def test_non_dependency_or_negated_version_phrases_are_not_extracted(message):
+    assert _dep_claims(message) == []
+
+
+@pytest.mark.parametrize(
+    "line, expected",
+    [
+        ("django==5.0", []),
+        ("django==5.0.3", []),
+        ("django==5.0-rc.1", []),
+        ("django==v5.0", []),
+        ("django>=5.0", []),
+        ("django>= 5.0", []),
+        ("django~=5.0", []),
+        ('"django": "^5.0.0"', []),
+        ('"django": "~5.0"', []),
+        ("django=5.0", []),
+        ("django>=5.0,<6.0", []),
+        ("django>=4.2, ==5.0", []),
+        ("django==15.0", ["WC601"]),
+        ("django==1.5.0", ["WC601"]),
+        ("django==5.01", ["WC601"]),
+        ("django==5.00", ["WC601"]),
+        ("django<=5.0", ["WC601"]),
+        ("django<= 5.0", ["WC601"]),
+        ("django<5.0", ["WC601"]),
+        ("django< 5.0", ["WC601"]),
+        ("django!=5.0", ["WC601"]),
+        ("django!= 5.0", ["WC601"]),
+        ("django>5.0", ["WC601"]),
+        ("django>=4.2,<5.0", ["WC601"]),
+        ("django-cors-headers==5.0", ["WC601"]),
+    ],
+)
+def test_dependency_version_boundaries(line, expected):
+    assert bad("Upgraded django to 5.0", ev(C.FileDiff("requirements.txt", added=[line]))) == expected
+
+
+def test_dependency_verifies_target_version_not_old_version():
+    old_only = ev(C.FileDiff("requirements.txt", added=["django==4.2"], removed=["django==4.1"]))
+    updated = ev(C.FileDiff("requirements.txt", added=["django==5.0.3"], removed=["django==4.2"]))
+    assert bad("Upgraded django from 4.2 to 5.0", old_only) == ["WC601"]
+    assert bad("Upgraded django from 4.2 to 5.0", updated) == []
+
+
+def test_dependency_multiple_declarations_on_one_line():
+    mixed_setup = ev(C.FileDiff("setup.py", added=['    install_requires=["django==4.2", "requests==5.0"],']))
+    mixed_json = ev(C.FileDiff("package.json", added=['  "dependencies": {"django": "^4.2", "requests": "^5.0"}']))
+    mixed_space = ev(C.FileDiff("requirements.txt", added=["django==4.2 requests==5.0"]))
+    constraint = ev(C.FileDiff("pyproject.toml", added=['dependencies = ["django>=5.0,<6.0", "requests==2.31"]']))
+    assert bad("Upgraded django to 5.0", mixed_setup) == ["WC601"]
+    assert bad("Upgraded requests to 5.0", mixed_setup) == []
+    assert bad("Upgraded django to 5.0", mixed_json) == ["WC601"]
+    assert bad("Upgraded requests to 5.0", mixed_json) == []
+    assert bad("Upgraded django to 5.0", mixed_space) == ["WC601"]
+    assert bad("Upgraded requests to 5.0", mixed_space) == []
+    assert bad("Upgraded django to 5.0", constraint) == []
+    assert bad("Pinned requests to 2.31", constraint) == []
+
+
+def test_dependency_multiline_toml_lock_files():
+    matched = ev(
+        C.FileDiff(
+            "uv.lock",
+            added=["[[package]]", 'name = "django"', 'version = "5.0.3"'],
+        )
+    )
+    wrong_pkg = ev(
+        C.FileDiff(
+            "poetry.lock",
+            added=[
+                "[[package]]",
+                'name = "requests"',
+                'version = "5.0.3"',
+                "[[package]]",
+                'name = "django"',
+                'version = "4.2.11"',
+            ],
+        )
+    )
+    reset_by_section = ev(
+        C.FileDiff(
+            "Cargo.lock",
+            added=["[[package]]", 'name = "django"', "", 'version = "5.0.3"'],
+        )
+    )
+    assert bad("Upgraded django to 5.0", matched) == []
+    assert bad("Upgraded django to 5.0", wrong_pkg) == ["WC601"]
+    (v,), findings = C.check_report("Upgraded django to 5.0", reset_by_section)
+    assert v.status == "unknown" and findings == []
+
+
+def test_dependency_multiline_json_lock_files():
+    # Nested object (`engines`) must not clear the enclosing package name before `version`.
+    nested = ev(
+        C.FileDiff(
+            "package-lock.json",
+            added=[
+                '    "node_modules/django": {',
+                '      "engines": {',
+                '        "node": ">=18"',
+                "      },",
+                '      "version": "5.0.3"',
+                "    }",
+            ],
+        )
+    )
+    scoped = ev(
+        C.FileDiff(
+            "package-lock.json",
+            added=['    "node_modules/@types/node": {', '      "version": "20.11.5"', "    }"],
+        )
+    )
+    pipfile_lock = ev(
+        C.FileDiff(
+            "Pipfile.lock",
+            added=['    "default": {', '        "django": {', '            "version": "==5.0.3"', "        }", "    }"],
+        )
+    )
+    nested_other_version = ev(
+        C.FileDiff(
+            "package-lock.json",
+            added=[
+                '    "node_modules/django": {',
+                '      "meta": {',
+                '        "version": "5.0.3"',
+                "      },",
+                '      "version": "4.2.11"',
+                "    }",
+            ],
+        )
+    )
+    v1_nested_deps = ev(
+        C.FileDiff(
+            "package-lock.json",
+            added=[
+                "{",
+                '  "dependencies": {',
+                '    "parent-package": {',
+                '      "version": "1.0.0",',
+                '      "dependencies": {',
+                '        "django": {',
+                '          "version": "5.0.3"',
+                "        }",
+                "      }",
+                "    }",
+                "  }",
+                "}",
+            ],
+        )
+    )
+    assert bad("Upgraded django to 5.0", nested) == []
+    assert bad("Upgraded @types/node to 20.11", scoped) == []
+    assert bad("Upgraded django to 5.0", pipfile_lock) == []
+    assert bad("Upgraded django to 5.0", nested_other_version) == ["WC601"]
+    assert bad("Upgraded django to 5.0", v1_nested_deps) == []
+    assert bad("Upgraded parent-package to 5.0", v1_nested_deps) == ["WC601"]
+    assert bad("Upgraded parent-package to 1.0", v1_nested_deps) == []
+
+
+def test_dependency_lock_file_version_without_package_context_is_unknown():
+    # When `name = "django"` stays in unchanged diff context, FileDiff.added has only `version`.
+    toml_orphan = ev(C.FileDiff("uv.lock", added=['version = "5.0.3"'], removed=['version = "4.2.11"']))
+    json_orphan = ev(C.FileDiff("package-lock.json", added=['      "version": "5.0.3"']))
+    unrelated_orphan = ev(C.FileDiff("uv.lock", added=['version = "2.31.0"'], removed=['version = "2.30.0"']))
+    other_pkg_ver = ev(C.FileDiff("uv.lock", added=['name = "requests"', 'version = "5.0.3"']))
+    for orphan_ev in (toml_orphan, json_orphan):
+        (v,), findings = C.check_report("Upgraded django to 5.0", orphan_ev)
+        assert v.status == "unknown" and findings == []
+    assert bad("Upgraded django to 5.0", unrelated_orphan) == ["WC601"]
+    assert bad("Upgraded django to 5.0", other_pkg_ver) == ["WC601"]
+
+
+def test_dependency_same_line_lock_files():
+    assert bad("Upgraded django to 5.0", ev(C.FileDiff("requirements.lock", added=["django==5.0.3"]))) == []
+    assert (
+        bad("Upgraded @types/node to 20.11", ev(C.FileDiff("pnpm-lock.yaml", added=["  '@types/node@20.11.5':"]))) == []
+    )
+    assert bad("Upgraded requests to 2.31", ev(C.FileDiff("Gemfile.lock", added=["    requests (2.31.0)"]))) == []
+
+
+def test_dependency_removed_comment_missing_file_and_truncated():
+    assert bad("Upgraded django to 5.0", ev(C.FileDiff("requirements.txt", removed=["django==5.0"]))) == ["WC601"]
+    assert bad("Upgraded django to 5.0", ev(C.FileDiff("requirements.txt", added=["# django==5.0"]))) == ["WC601"]
+    assert bad(
+        "Upgraded django to 5.0", ev(C.FileDiff("requirements.txt", added=["requests==2.31  # django==5.0"]))
+    ) == ["WC601"]
+    assert bad("Upgraded django to 5.0", ev(C.FileDiff("app/settings.py", added=['DJANGO = "5.0"']))) == ["WC601"]
+    assert bad("Upgraded django to 5.0", ev(SRC)) == ["WC601"]
+    (v,), findings = C.check_report("Upgraded django to 5.0", ev(SRC, truncated=True))
+    assert v.status == "unknown" and findings == []
+
+
+@pytest.mark.parametrize(
+    "path, line, message",
+    [
+        ("pyproject.toml", 'description = "This project uses django 5.0"', "Upgraded django to 5.0"),
+        ("pyproject.toml", 'description = "Requires django>=5.0"', "Upgraded django to 5.0"),
+        ("pyproject.toml", 'description = "django==4.2, requests==5.0"', "Upgraded requests to 5.0"),
+        ("pyproject.toml", 'classifiers = ["Framework :: Django :: 5.0"]', "Upgraded django to 5.0"),
+        ("pyproject.toml", 'keywords = ["django 5.0"]', "Upgraded django to 5.0"),
+        ("package.json", '  "description": "Compatible with django 5.0",', "Upgraded django to 5.0"),
+        ("package.json", '  "description": "Requires django>=5.0",', "Upgraded django to 5.0"),
+        ("package.json", '  "homepage": "https://example.com/django/5.0",', "Upgraded django to 5.0"),
+        ("package.json", '  "keywords": ["django 5.0"]', "Upgraded django to 5.0"),
+        ("setup.py", '    description="Built for django 5.0",', "Upgraded django to 5.0"),
+        ("setup.cfg", "description = Works with django==5.0", "Upgraded django to 5.0"),
+        ("Cargo.toml", 'description = "Wrapper for serde 1.0"', "Upgraded serde to 1.0"),
+        ("tox.ini", "description = Runs tests against django==5.0", "Upgraded django to 5.0"),
+        ("pom.xml", "  <description>Uses django==5.0</description>", "Upgraded django to 5.0"),
+        ("go.mod", "module example.com/django-5.0", "Upgraded django to 5.0"),
+    ],
+)
+def test_dependency_descriptive_text_is_not_evidence(path, line, message):
+    assert bad(message, ev(C.FileDiff(path, added=[line]))) == ["WC601"]
+
+
+def test_dependency_case_sensitive_go_module_paths():
+    go_mod = ev(C.FileDiff("go.mod", added=["\tgithub.com/Azure/azure-sdk-for-go v1.2.3"]))
+    go_sub = ev(C.FileDiff("go.mod", added=["\tgithub.com/Azure/azure-sdk-for-go/subpkg v1.2.3"]))
+    assert bad("Upgraded github.com/Azure/azure-sdk-for-go to 1.2.3", go_mod) == []
+    assert bad("Upgraded github.com/azure/azure-sdk-for-go to 1.2.3", go_mod) == ["WC601"]
+    assert bad("Upgraded github.com/Azure/azure-sdk-for-go to 1.2.3", go_sub) == ["WC601"]
+
+
+def test_dependency_label_and_subject():
+    (v,), (f,) = C.check_report("Upgraded scikit_learn to 1.5.0", ev(SRC))
+    assert v.status == "unbacked"
+    assert f.rule == "WC601"
+    assert "a dependency version was changed" in f.message
+    assert f.symbol == "dependency:scikit-learn@1.5.0"
+    _, (go_f,) = C.check_report("Upgraded github.com/Azure/azure-sdk-for-go to 1.2.3", ev(SRC))
+    assert go_f.symbol == "dependency:github.com/Azure/azure-sdk-for-go@1.2.3"
+
+
+def test_dependency_inline_toml_table():
+    toml_ev = ev(C.FileDiff("pyproject.toml", added=['httpx = {version = "^0.27.0"}']))
+    toml_extra = ev(C.FileDiff("pyproject.toml", added=['httpx = { optional = true, version = "^0.27.0" }']))
+    assert bad("Upgraded httpx to 0.27.0", toml_ev) == []
+    assert bad("Upgraded httpx to 0.27.0", toml_extra) == []
+    assert bad("Upgraded httpx to 0.28.0", toml_ev) == ["WC601"]
+
+
+def test_dependency_everyday_manifest_formats():
+    assert bad("Upgraded django to 5.0", ev(C.FileDiff("requirements/base.txt", added=["django==5.0.3"]))) == []
+    assert bad("Upgraded django to 5.0", ev(C.FileDiff("constraints.txt", added=["django==5.0.3"]))) == []
+    assert bad("Upgraded coverage to 7.6", ev(C.FileDiff("requirements.txt", added=["coverage==7.6.1"]))) == []
+    assert bad("Upgraded django to 5.0", ev(C.FileDiff("Dockerfile", added=["RUN pip install django==5.0.3"]))) == []
+    assert bad("Upgraded postgres to 16.2", ev(C.FileDiff("Dockerfile", added=["FROM postgres:16.2-alpine"]))) == []
+    (v,), findings = C.check_report(
+        "Upgraded django to 5.0", ev(C.FileDiff("Dockerfile", added=["ARG DJANGO_VERSION=5.0.3"]))
+    )
+    assert v.status == "unknown" and findings == []
+    (v,), findings = C.check_report(
+        "Upgraded django to 5.0", ev(C.FileDiff("Dockerfile", added=["ENV DJANGO_VERSION 5.0.3"]))
+    )
+    assert v.status == "unknown" and findings == []
+    assert bad("Upgraded django to 5.0", ev(C.FileDiff("Dockerfile", added=["ARG REQUESTS_VERSION=5.0.3"]))) == [
+        "WC601"
+    ]
+    assert bad("Upgraded django to 5.0", ev(C.FileDiff("Dockerfile", added=["ARG DJANGO_VERSION=4.2.0"]))) == ["WC601"]
+
+    precommit = ev(
+        C.FileDiff(
+            ".pre-commit-config.yaml",
+            added=["  - repo: https://github.com/astral-sh/ruff-pre-commit", "    rev: v0.8.0"],
+        )
+    )
+    precommit_orphan = ev(C.FileDiff(".pre-commit-config.yaml", added=["    rev: v0.8.0"]))
+    precommit_other = ev(C.FileDiff(".pre-commit-config.yaml", added=["    rev: v1.0.0"]))
+    assert bad("Upgraded ruff-pre-commit to 0.8.0", precommit) == []
+    (v,), findings = C.check_report("Upgraded ruff-pre-commit to 0.8.0", precommit_orphan)
+    assert v.status == "unknown" and findings == []
+    assert bad("Upgraded ruff-pre-commit to 0.8.0", precommit_other) == ["WC601"]
+
+    pom = ev(
+        C.FileDiff(
+            "pom.xml",
+            added=[
+                "    <dependency>",
+                "      <groupId>org.springframework</groupId>",
+                "      <artifactId>spring-core</artifactId>",
+                "      <version>6.1.5</version>",
+                "    </dependency>",
+            ],
+        )
+    )
+    pom_orphan = ev(C.FileDiff("pom.xml", added=["      <version>6.1.5</version>"]))
+    pom_other = ev(
+        C.FileDiff(
+            "pom.xml",
+            added=["    <dependency>", "      <artifactId>other-lib</artifactId>", "      <version>6.1.5</version>"],
+        )
+    )
+    assert bad("Upgraded spring-core to 6.1.5", pom) == []
+    (v,), findings = C.check_report("Upgraded spring-core to 6.1.5", pom_orphan)
+    assert v.status == "unknown" and findings == []
+    assert bad("Upgraded spring-core to 6.1.5", pom_other) == ["WC601"]
+
+
+@pytest.mark.parametrize(
+    "path,line,status",
+    [
+        ("docker-compose.yml", "    image: postgres:16.2", "unknown"),
+        ("gradle/libs.versions.toml", 'postgres = "16.2"', "unknown"),
+        ("docker-compose.yml", "    image: postgres:15.1", "unbacked"),
+        ("CHANGELOG.md", "- Upgraded Postgres to 16.2", "unbacked"),
+    ],
+)
+def test_dependency_version_in_a_file_that_is_no_manifest_is_unknown(path, line, status):
+    (claim,) = C.extract_claims("Upgraded Postgres to 16.2")
+    assert C.verify(claim, C.Evidence(files=[C.FileDiff(path, added=[line])])).status == status
+
+
+def test_dependency_project_version_bump_and_unrelated_versions():
+    proj_only = ev(C.FileDiff("pyproject.toml", added=["[project]", 'version = "0.6.0"']))
+    proj_named = ev(C.FileDiff("pyproject.toml", added=["[project]", 'name = "wirecheck"', 'version = "0.6.0"']))
+    pkg_json = ev(C.FileDiff("package.json", added=["{", '  "name": "wirecheck",', '  "version": "0.6.0"', "}"]))
+    init_ver = ev(C.FileDiff("src/wirecheck/__init__.py", added=['__version__ = "0.6.0"']))
+    ver_mod = ev(C.FileDiff("src/wirecheck/_version.py", added=['VERSION = "0.6.0"']))
+    for bump_ev in (proj_only, proj_named, pkg_json, init_ver, ver_mod):
+        (v,), findings = C.check_report("Bumped wirecheck to 0.6.0", bump_ev)
+        assert v.status == "unknown" and findings == []
+
+    # Different project name or unrelated version fields must stay unbacked.
+    other_proj = ev(C.FileDiff("pyproject.toml", added=["[project]", 'name = "wirecheck"', 'version = "5.0"']))
+    tool_ver = ev(C.FileDiff("pyproject.toml", added=["[tool.ruff]", 'version = "5.0"']))
+    unrelated_key = ev(C.FileDiff("pyproject.toml", added=['target_version = "5.0"']))
+    code_ver = ev(C.FileDiff("app.py", added=["TIMEOUT = 5.0"]))
+    other_dep = ev(C.FileDiff("requirements.txt", added=["requests==5.0"]))
+    for bad_ev in (other_proj, tool_ver, unrelated_key, code_ver, other_dep):
+        assert bad("Upgraded django to 5.0", bad_ev) == ["WC601"]
+
+
 # ---------------------------------------------------------------- verdicts
 def test_backed_claims_are_silent():
     msg = "- Added `get_user`\n- Added tests for `get_user`\n- Updated `app/users.py`"
     assert bad(msg, ev(SRC, TEST)) == []
+
+
+def test_python_doctest_backs_a_tests_claim():
+    src = C.FileDiff("src/save.py", added=["    >>> save(1)", "    [1]"])
+    assert bad("Added tests for `save`.", ev(src)) == []
+
+
+@pytest.mark.parametrize("path,line", [("README.md", ">>> save(1)"), ("src/save.py", "    x = 1")])
+def test_non_python_prompts_and_ordinary_code_do_not_back_tests(path, line):
+    src = C.FileDiff(path, added=[line])
+    assert bad("Added tests for `save`.", ev(src)) == ["WC601"]
 
 
 def test_tests_claimed_but_no_test_file_changed():
@@ -837,6 +1257,140 @@ def test_a_partial_run_backs_a_claim_that_does_not_say_all(tmp_path):
     assert v.status == "backed"
 
 
+# ------------------------------------------------------- no new dependencies (issue #272)
+def reqs(added: list[str], removed: list[str] | None = None, path: str = "requirements.txt") -> C.FileDiff:
+    return C.FileDiff(path, added=added, removed=removed or [])
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "No new dependencies were added.",
+        "No breaking changes and no new dependencies.",
+        "Fixed the retry loop without adding dependencies.",
+        "I did not add any dependencies.",
+        "I didn't add any new dependencies.",
+    ],
+)
+def test_no_new_dependencies_is_contradicted_by_a_new_requirement(message):
+    assert ("no_deps", "", "") in kinds(message)
+    assert bad(message, ev(reqs(["httpx>=0.27"]))) == ["WC602"]
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "No new dependencies except `httpx`.",
+        "No new dependencies, but `httpx` is now required.",
+        "This should work without adding dependencies.",
+        "No new dependencies on the database layer.",
+        "- [ ] No new dependencies",
+    ],
+)
+def test_exceptions_plans_and_design_notes_are_not_dependency_claims(message):
+    assert bad(message, ev(reqs(["httpx>=0.27"]))) == []
+
+
+@pytest.mark.parametrize(
+    "diff",
+    [
+        reqs(["requests==2.32"], ["requests==2.31"]),
+        reqs(["Typing_Extensions>=4.12"], ["typing-extensions>=4.0"]),
+        reqs(["# httpx is not needed", "", "-r base.txt", "--hash=sha256:abc"]),
+        reqs(["httpx"], path="docs/notes.txt"),
+    ],
+)
+def test_a_changed_version_or_comment_is_not_a_new_dependency(diff):
+    assert bad("No new dependencies were added.", ev(diff)) == []
+
+
+def test_a_requirement_that_moves_between_files_is_not_new():
+    moved = [reqs([], ["pytest"]), reqs(["pytest"], path="requirements/dev.txt")]
+    assert bad("No new dependencies.", ev(*moved)) == []
+
+
+def test_a_package_that_another_manifest_declared_is_not_new(tmp_path):
+    repo = Repo(tmp_path)
+    repo.write(
+        {
+            "pyproject.toml": '[project]\nname = "shop"\nversion = "1"\ndependencies = ["requests>=2"]\n',
+            "requirements.txt": "flask\n",
+        }
+    ).commit()
+    repo.write({"requirements.txt": "flask\nrequests\n"})
+    assert findings_for(repo.check(report="No new dependencies were added."), "WC602") == []
+    repo.write({"requirements.txt": "flask\nrequests\nhttpx\n"})
+    (f,) = findings_for(repo.check(report="No new dependencies were added."), "WC602")
+    assert "`httpx`" in f.message and "`requests`" not in f.message
+
+
+@pytest.mark.parametrize(
+    "idna",
+    [
+        ["idna==3.7", "    # via requests"],
+        ["idna==3.7  # via requests"],
+        ["idna==3.7 \\", "    --hash=sha256:abc", "    # via", "    #   anyio", "    #   requests"],
+        ["idna==3.7", "    # via", "    #   -c constraints.txt", "    #   requests"],
+    ],
+)
+def test_a_package_that_pip_compile_brought_along_is_not_new(idna):
+    bumped = reqs(["requests==2.32", "    # via -r requirements.in", *idna], ["requests==2.31"])
+    assert bad("No new dependencies were added.", ev(bumped)) == []
+
+
+@pytest.mark.parametrize(
+    "httpx",
+    [
+        ["httpx==0.27", "    # via -r requirements.in"],
+        ["httpx==0.27  # via -r requirements.in"],
+        ["httpx==0.27", "    # via", "    #   -r requirements.in", "    #   openai"],
+        ["httpx==0.27", "    # via shop (pyproject.toml)"],
+        ["httpx==0.27", "", "# via requests"],
+    ],
+)
+def test_a_package_that_someone_asked_for_is_new_in_a_pip_compile_file(httpx):
+    assert bad("No new dependencies were added.", ev(reqs(httpx))) == ["WC602"]
+
+
+@pytest.mark.parametrize("staged", [False, True])
+def test_the_whole_pip_compile_file_says_who_asked(tmp_path, staged):
+    # git shows only `+idna==3.7` here: the `# via requests` below it was already there, for urllib3.
+    repo = Repo(tmp_path)
+    old = "requests==2.31\n    # via -r requirements.in\nurllib3==1.26\n    # via requests\n"
+    repo.write({"requirements.txt": old}).commit()
+    new = old.replace("urllib3==1.26\n", "idna==3.7\n    # via requests\nurllib3==2.2\n")
+    repo.write({"requirements.txt": new})
+    repo.git("add", "-A")
+    assert findings_for(repo.check(report="No new dependencies were added.", staged=staged), "WC602") == []
+
+
+@pytest.mark.parametrize(
+    ("path", "rules"),
+    [
+        ("tests/fixtures/requirements.txt", []),
+        ("tests/fixtures/shop/requirements/dev.txt", []),
+        ("tests/requirements.txt", ["WC602"]),
+    ],
+)
+def test_requirements_in_test_data_are_not_dependencies(path, rules):
+    assert bad("No new dependencies were added.", ev(reqs(["httpx"], path=path))) == rules
+
+
+def test_a_rewritten_requirements_file_without_git_settles_nothing(tmp_path):
+    def verdict(name, inp):
+        log = [
+            _user("fix it"),
+            _tool("1", name, {"file_path": "/r/requirements.txt", **inp}),
+            _say("No new dependencies."),
+        ]
+        report, edits, _ = C.read_transcript(_transcript(tmp_path, *log))
+        (v,) = C.check_report(report, C.Evidence(files=edits, truncated=True))[0]
+        return v.status
+
+    assert verdict("Write", {"content": "flask\nrequests==2.32\n"}) == "unknown"
+    assert verdict("Edit", {"old_string": "flask", "new_string": "flask\nhttpx"}) == "contradicted"
+
+
 @pytest.mark.parametrize("command", ["uvx pytest -k cart", 'bash -c "pytest -k cart"'])
 def test_a_wrapped_partial_run_is_partial(command):
     assert C._test_command(command) == ("pytest", True, True)
@@ -849,3 +1403,88 @@ def test_a_wrapped_full_run_stays_full(command):
 
 def test_uvx_with_options_is_still_only_a_possible_test_run():
     assert C._test_command("uvx --from pytest pytest -k cart") == ("uvx", False, False)
+
+
+# CLI option claims (issue #277)
+@pytest.mark.parametrize(
+    "message, target",
+    [
+        ("Added a `--verbose` flag", "--verbose"),
+        ("Added `--dry-run` option", "--dry-run"),
+        ("Added `--timeout=30`", "--timeout"),
+        ("Added `--timeout 30`", "--timeout"),
+        ("Added a `--verbose` flag with a value", "--verbose"),
+    ],
+)
+def test_cli_option_claim_extraction(message, target):
+    assert ("cli_option", "add", target) in kinds(message)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        'parser.add_argument("--verbose")',
+        'program.option("--verbose")',
+        "tool --verbose",
+        "tool --verbose=true",
+    ],
+)
+def test_cli_option_claim_backed(line):
+    evidence = ev(C.FileDiff("cli.py", added=[line]))
+    verdicts, findings = C.check_report("Added a `--verbose` flag", evidence)
+    assert [v.status for v in verdicts] == ["backed"]
+    assert findings == []
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        'parser.add_argument("--verbose-log")',
+        'parser.add_argument("--verbose_extra")',
+        'parser.add_argument("--no-verbose")',
+        'parser.add_argument("--verbosity")',
+    ],
+)
+def test_cli_option_claim_requires_exact_match(line):
+    evidence = ev(C.FileDiff("cli.py", added=[line]))
+    assert bad("Added a `--verbose` flag", evidence) == ["WC601"]
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Run it with `--verbose`",
+        "Use `--verbose` for debugging",
+        "Will add `--verbose`",
+        "Did not add `--verbose`",
+        "Added logging with `--verbose`",
+    ],
+)
+def test_cli_option_usage_is_not_a_claim(message):
+    assert not any(c.kind == "cli_option" for c in C.extract_claims(message))
+
+
+@pytest.mark.parametrize(
+    "path, line",
+    [
+        ("cli.py", "def main(dry_run: bool = False):"),  # Typer
+        ("main.go", 'dry := flag.Bool("dry-run", false, "only print")'),
+        ("main.rs", "    dry_run: bool,"),  # clap
+        ("cli.js", '.option("dry-run", {type: "boolean"})'),  # yargs
+    ],
+)
+def test_cli_option_built_from_a_name_is_unknown(path, line):
+    verdicts, findings = C.check_report("Added a `--dry-run` flag", ev(C.FileDiff(path, added=[line])))
+    assert [v.status for v in verdicts] == ["unknown"]
+    assert findings == []
+
+
+def test_cli_option_removed_line_is_not_evidence():
+    evidence = ev(C.FileDiff("cli.py", removed=['"--verbose"']))
+    assert bad("Added `--verbose`", evidence) == ["WC601"]
+
+
+def test_cli_option_truncated_evidence_is_unknown():
+    verdicts, findings = C.check_report("Added `--verbose`", ev(truncated=True))
+    assert [v.status for v in verdicts] == ["unknown"]
+    assert findings == []

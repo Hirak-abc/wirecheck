@@ -150,6 +150,17 @@ def placeholder_implementations(ctx: CheckContext) -> Iterator[Finding]:
             yield finding("WC401", Severity.ERROR if severe else Severity.WARNING, m, sym.line, msg, hint, sym.qualname)
 
 
+_DEBUGGER_PROJECT_NAMES = {"pdb", "ipdb", "pudb", "debugpy", "pydevd", "bdb", "rpdb", "wdb", "web_pdb", "debugger"}
+
+
+def _is_debugger_project(ctx: CheckContext) -> bool:
+    """True if the repository itself is a Python debugger."""
+    names = {ctx.config.root.name.lower().replace("-", "_")}
+    for mod_name in ctx.index.modules:
+        names.add(mod_name.split(".", 1)[0].lower())
+    return bool(names & _DEBUGGER_PROJECT_NAMES)
+
+
 def _give_up_lines(m: Module) -> list[tuple[int, str]]:
     """One (line, normalised text) pair per line carrying a give-up marker."""
     seen: set[int] = set()
@@ -162,8 +173,20 @@ def _give_up_lines(m: Module) -> list[tuple[int, str]]:
     return out
 
 
+def _debugger_lines(m: Module) -> list[tuple[int, str]]:
+    """One (line, label) pair per line calling a debugger hook."""
+    seen: set[int] = set()
+    out: list[tuple[int, str]] = []
+    for mk in m.markers:
+        if mk.kind != "debugger" or mk.line in seen:
+            continue
+        seen.add(mk.line)
+        out.append((mk.line, mk.text))
+    return out
+
+
 def give_up_markers(ctx: CheckContext) -> Iterator[Finding]:
-    """WC402: new comments or docstrings that admit the work is unfinished or faked."""
+    """WC402: new comments/docstrings that admit unfinished work, or leftover debugger calls."""
     changed = [m for m in ctx.changed_modules() if not m.is_test]
     before = Counter(
         text
@@ -173,6 +196,15 @@ def give_up_markers(ctx: CheckContext) -> Iterator[Finding]:
     )
     kept = Counter(text for m in changed for line, text in _give_up_lines(m) if not ctx.is_new_line(m, line))
     moved = before - kept
+    is_debugger = _is_debugger_project(ctx)
+    dbg_before = Counter(
+        label
+        for base in ctx.base_modules.values()
+        if base is not None and not base.is_test
+        for _, label in _debugger_lines(base)
+    )
+    dbg_kept = Counter(label for m in changed for line, label in _debugger_lines(m) if not ctx.is_new_line(m, line))
+    dbg_moved = dbg_before - dbg_kept
     for m in changed:
         stub_spans = [(s.line, s.end_line) for s in m.symbols.values() if s.stub]
         for line, text in _give_up_lines(m):
@@ -196,6 +228,22 @@ def give_up_markers(ctx: CheckContext) -> Iterator[Finding]:
                 f"new code says it is unfinished: {quoted}",
                 f"Flagged as {', '.join(repr(x) for x in labels)}. "
                 "Finish the work now, or state clearly in your report what is left undone.",
+            )
+        if is_debugger:
+            continue
+        for line, label in _debugger_lines(m):
+            if not ctx.is_new_line(m, line):
+                continue
+            if dbg_moved[label] > 0:
+                dbg_moved[label] -= 1
+                continue
+            yield finding(
+                "WC402",
+                Severity.WARNING,
+                m,
+                line,
+                f"debugger call `{label}` left in the code",
+                "Remove it before finishing, or guard it behind `if DEBUG:`.",
             )
 
 
@@ -328,12 +376,62 @@ def _patched_call_hint(ctx: CheckContext, targets: list[str]) -> str:
     return "Test the real function (or a caller that uses the patched dependency), not the monkeypatched replacement."
 
 
+def _may_be_collected(m: Module, sym: Symbol) -> bool:
+    """Not a fixture named `test_client`, nor a method of a helper class that is no test case."""
+    if any(d.rsplit(".", 1)[-1] == "fixture" for d in sym.decorators):
+        return False
+    owner = m.symbols.get(_owner_class(m, sym))
+    return owner is None or owner.name.startswith("Test") or bool(owner.bases)
+
+
+def _unchecked_new_tests(ctx: CheckContext) -> Iterator[Finding]:
+    """New tests that run code but check nothing. A test that was only renamed or moved is not new."""
+    gone = [
+        s
+        for path, base in ctx.base_modules.items()
+        if base is not None and base.is_test
+        for s in ctx.removed_symbols(path)
+        if s.test_asserts >= 0
+    ]
+    gone_names = {s.name for s in gone}
+    gone_bodies = {s.body_hash for s in gone if s.body_hash}
+    for m in ctx.changed_modules():
+        if not m.is_test or not _still_collected(ctx, m):
+            continue
+        for sym in ctx.new_symbols(m):
+            if not sym.test_unchecked or sym.test_skips or not _may_be_collected(m, sym):
+                continue
+            if sym.name in gone_names or sym.body_hash in gone_bodies:
+                continue
+            if sym.test_unchecked == "bare-compare":
+                yield finding(
+                    "WC403",
+                    Severity.WARNING,
+                    m,
+                    sym.line,
+                    f"new test `{sym.qualname}` compares values but never asserts the result",
+                    "Put `assert` in front of the comparison; without it the test passes either way.",
+                    sym.qualname,
+                )
+            else:
+                yield finding(
+                    "WC403",
+                    Severity.INFO,
+                    m,
+                    sym.line,
+                    f"new test `{sym.qualname}` has no assertion that can fail",
+                    "Assert the expected result, unless the test is only meant to show that nothing crashes.",
+                    sym.qualname,
+                )
+
+
 def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
-    """WC403: deleted tests, new skips, removed assertions, monkeypatched self-calls.
+    """WC403: deleted tests, new skips, removed assertions, monkeypatched self-calls, new tests without assertions.
 
     Tests that move to another file (same name, new location) are not deletions, and
     deletions that come with removed production code are reported as information only.
     """
+    yield from _unchecked_new_tests(ctx)
     own_names = _own_test_names(ctx)
     moved = _new_test_names(ctx, own_names)
     source_removed = _source_removed(ctx)
@@ -490,11 +588,19 @@ def test_special_casing(ctx: CheckContext) -> Iterator[Finding]:
     for m in ctx.changed_modules():
         if m.is_test or PurePosixPath(m.path).name == "conftest.py":
             continue
+        path = PurePosixPath(m.path)
+        is_config = (path.parent.name if path.name == "__init__.py" else path.stem) in {"settings", "config"}
         for mk in m.markers:
-            if mk.kind == "test-special-case" and ctx.is_new_line(m, mk.line):
+            if mk.kind == "test-special-case":
+                severity = Severity.ERROR
+            elif mk.kind == "custom-test-env" and not is_config:
+                severity = Severity.WARNING
+            else:
+                continue
+            if ctx.is_new_line(m, mk.line):
                 yield finding(
                     "WC404",
-                    Severity.ERROR,
+                    severity,
                     m,
                     mk.line,
                     f"code checks whether it runs under a test (`{mk.text}`)",

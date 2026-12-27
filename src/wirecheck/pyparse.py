@@ -49,6 +49,10 @@ _DYNAMIC_IMPORT_CALLS = {
 }
 _LOGGING_MODULES = {"logging", "structlog", "loguru"}
 
+# What an `if` reads when it asks about the Python version, or whether a module is there at all.
+_VERSION_READS = {"version_info", "hexversion", "python_version", "python_version_tuple", "find_spec"}
+_VERSION_FLAG = re.compile(r"(?i)(^|_)py(thon)?_?((ge|gte|lt)_?)?3")  # `PY311`, `IS_PY3_11`, from a compat module
+
 
 def resolve_relative(module: str, is_package: bool, level: int, target: str | None) -> str:
     """Turn `from ..x import y` inside `module` into an absolute dotted name."""
@@ -246,6 +250,9 @@ class _Collector(ast.NodeVisitor):
         self.func_depth = 0
         self.try_depth = 0
         self.type_checking_depth = 0
+        self.debug_depth = 0
+        self.version_depth = 0
+        self.version_flags: set[str] = set()  # names assigned from a look at the version
         self.envs: list[dict[str, str]] = []
         self._handled: set[int] = set()
         self._value_reads: dict[
@@ -256,6 +263,7 @@ class _Collector(ast.NodeVisitor):
         self.guards: list[set[tuple[str, str]]] = []
         self.attr_error_depth = 0
         self.call_error_depth = 0  # inside `with pytest.raises(TypeError)` and friends
+        self.store_error_depth = 0  # inside `with pytest.raises(AttributeError)` and friends
         self.own_name = ""  # the module-level function whose body is being read
         self.module_scope = self.scope = _Scope("module")
         self.scoped_loads: list[tuple[NameUse, _Scope]] = []
@@ -357,6 +365,8 @@ class _Collector(ast.NodeVisitor):
             if self.mod.is_test and node.name.startswith("test"):
                 sym = self.mod.symbols[qual]
                 sym.test_asserts, sym.test_skips = pyfacts.test_facts(node)
+                if sym.test_asserts == 0:
+                    sym.test_unchecked = pyfacts.unchecked_test(node)
         self._docstring_markers(node)
         for deco in node.decorator_list:
             self.visit(deco)
@@ -376,17 +386,21 @@ class _Collector(ast.NodeVisitor):
         self.guards.append(pyfacts.guarded_members(node.body))
         outer_attr_error_depth, self.attr_error_depth = self.attr_error_depth, 0  # the body runs later
         outer_call_error_depth, self.call_error_depth = self.call_error_depth, 0
+        outer_store_error_depth, self.store_error_depth = self.store_error_depth, 0
         outer_name_error_depth, self.name_error_depth = self.name_error_depth, 0
         if self._at_top:
             self.own_name = node.name
         self.func_depth += 1
+        outer_version_depth = self.version_depth  # an early `return` covers only the rest of this function
         for stmt in node.body:
             self.visit(stmt)
+        self.version_depth = outer_version_depth
         self.func_depth -= 1
         if self._at_top:
             self.own_name = ""
         self.attr_error_depth = outer_attr_error_depth
         self.call_error_depth = outer_call_error_depth
+        self.store_error_depth = outer_store_error_depth
         self.name_error_depth = outer_name_error_depth
         self.guards.pop()
         self.envs.pop()
@@ -513,6 +527,7 @@ class _Collector(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_Subscript(self, node: ast.Subscript) -> None:
+        self._record_custom_test_env(node)
         self._mark_read(node.value, "operation", node)
         self.generic_visit(node)
 
@@ -521,6 +536,10 @@ class _Collector(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_Assign(self, node: ast.Assign) -> None:
+        if not self.func_depth and self._reads_version(node.value):
+            names = {t.id for t in node.targets if isinstance(t, ast.Name)}
+            self.version_flags |= names
+            self.version_depth += "pytestmark" in names  # the whole module is skipped on other versions
         self._mark_read(node.value, "result", node)
         self._record_assign_targets(node.targets, node.lineno, getattr(node, "end_lineno", node.lineno))
         if (
@@ -534,6 +553,8 @@ class _Collector(ast.NodeVisitor):
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
         self._mark_read(node.value, "result", node)
         self._record_assign_targets([node.target], node.lineno, getattr(node, "end_lineno", node.lineno))
+        if node.value is None:
+            self._handled.add(id(node.target))  # `obj.x: int` assigns nothing
         self.visit(node.target)
         self._visit_annotation(node.annotation)
         if node.value is not None:
@@ -581,6 +602,7 @@ class _Collector(ast.NodeVisitor):
                     in_try=self.try_depth > 0,
                     in_function=self.func_depth > 0,
                     type_checking=self.type_checking_depth > 0,
+                    version_checked=self.version_depth > 0,
                 )
             )
             if alias.name.split(".")[0] in _LOGGING_MODULES:
@@ -604,6 +626,7 @@ class _Collector(ast.NodeVisitor):
                         in_try=self.try_depth > 0,
                         in_function=self.func_depth > 0,
                         type_checking=self.type_checking_depth > 0,
+                        version_checked=self.version_depth > 0,
                     )
                 )
                 continue
@@ -619,6 +642,7 @@ class _Collector(ast.NodeVisitor):
                     in_try=self.try_depth > 0,
                     in_function=self.func_depth > 0,
                     type_checking=self.type_checking_depth > 0,
+                    version_checked=self.version_depth > 0,
                 )
             )
 
@@ -656,22 +680,32 @@ class _Collector(ast.NodeVisitor):
     def visit_With(self, node: ast.With | ast.AsyncWith) -> None:
         probes = pyfacts.suppresses_attribute_error(node)
         expects = pyfacts.expects_call_error(node)
+        expects_store = pyfacts.expects_attribute_error(node)
         may_fail = pyfacts.expects_import_error(node)
         probes_name = pyfacts.expects_name_error(node)
         for item in node.items:
             self.visit(item)
         self.attr_error_depth += probes
         self.call_error_depth += expects
+        self.store_error_depth += expects_store
         self.name_error_depth += probes_name
         self.try_depth += may_fail
         for stmt in node.body:
             self.visit(stmt)
         self.attr_error_depth -= probes
         self.call_error_depth -= expects
+        self.store_error_depth -= expects_store
         self.name_error_depth -= probes_name
         self.try_depth -= may_fail
 
     visit_AsyncWith = visit_With
+
+    def _reads_version(self, node: ast.AST) -> bool:
+        for sub in ast.walk(node):
+            name = sub.id if isinstance(sub, ast.Name) else sub.attr if isinstance(sub, ast.Attribute) else ""
+            if name in _VERSION_READS or name in self.version_flags or _VERSION_FLAG.search(name):
+                return True
+        return False
 
     def visit_If(self, node: ast.If) -> None:
         test = node.test
@@ -686,15 +720,29 @@ class _Collector(ast.NodeVisitor):
         )
         if is_main and not self.func_depth:
             self.mod.is_entry = True
+        is_debug = pyfacts.is_debug_guard(test)
+        versioned = self._reads_version(test)
         self.visit(test)
+        self.version_depth += versioned
         if is_tc:
             self.type_checking_depth += 1
+        if is_debug:
+            self.debug_depth += 1
         for stmt in node.body:
             self.visit(stmt)
+        if is_debug:
+            self.debug_depth -= 1
         if is_tc:
             self.type_checking_depth -= 1
         for stmt in node.orelse:
             self.visit(stmt)
+        # `if sys.version_info < (3, 11): raise ...` leaves every later line behind the check too.
+        leaves = isinstance(node.body[-1], (ast.Raise, ast.Return)) or (
+            isinstance(node.body[-1], ast.Expr)
+            and isinstance(node.body[-1].value, ast.Call)
+            and pyfacts.dotted(node.body[-1].value.func).rsplit(".", 1)[-1] in ("exit", "skip")
+        )
+        self.version_depth -= versioned and not leaves
 
     def visit_ExceptHandler(self, node: ast.ExceptHandler) -> None:
         last = node.body[-1]
@@ -741,6 +789,10 @@ class _Collector(ast.NodeVisitor):
                 self.mod.member_accesses.append(
                     MemberAccess(_dotted(node.value) or "?", typ, node.attr, node.lineno, value_use=use)
                 )
+        elif isinstance(node.ctx, ast.Store) and id(node) not in self._handled and not self.store_error_depth:
+            typ = self._receiver_type(node.value)
+            if typ and not self._guarded(node.value, node.attr):
+                self.mod.member_stores.append(MemberAccess(_dotted(node.value) or "?", typ, node.attr, node.lineno))
         self.mod.referenced_names.add(node.attr)
         if isinstance(node.ctx, (ast.Store, ast.Del)) and not (
             isinstance(node.value, ast.Name) and self._lookup(node.value.id).startswith("@class:")
@@ -788,12 +840,40 @@ class _Collector(ast.NodeVisitor):
     visit_ParamSpec = visit_TypeVar
     visit_TypeVarTuple = visit_TypeVar
 
+    def _record_custom_test_env(self, node: ast.AST) -> None:
+        if (key := pyfacts.custom_test_env_key(node)) is not None:
+            self.mod.markers.append(Marker(key.lineno, "custom-test-env", key.value))
+
     def visit_Compare(self, node: ast.Compare) -> None:
+        self._record_custom_test_env(node)
         if pyfacts.is_test_special_case(node):
             self.mod.markers.append(Marker(node.lineno, "test-special-case", ast.unparse(node)[:80]))
         self.generic_visit(node)
 
+    def _debugger_call_label(self, node: ast.Call) -> str | None:
+        func = node.func
+        if isinstance(func, ast.Name):
+            if func.id == "breakpoint" and not any(func.id in env for env in self.envs):
+                return "breakpoint()"
+            for imp in self.mod.imports:
+                if imp.alias == func.id and imp.module in pyfacts.DEBUGGER_MODULES and imp.name == "set_trace":
+                    return f"{imp.module}.set_trace()"
+            return None
+        if isinstance(func, ast.Attribute) and func.attr == "set_trace" and isinstance(func.value, ast.Name):
+            name = func.value.id
+            if name in pyfacts.DEBUGGER_MODULES and not any(
+                imp.alias == name and imp.module not in pyfacts.DEBUGGER_MODULES for imp in self.mod.imports
+            ):
+                return f"{name}.set_trace()"
+            for imp in self.mod.imports:
+                if imp.alias == name and imp.name is None and imp.module in pyfacts.DEBUGGER_MODULES:
+                    return f"{imp.module}.set_trace()"
+        return None
+
     def visit_Call(self, node: ast.Call) -> None:
+        self._record_custom_test_env(node)
+        if not self.debug_depth and (dbg := self._debugger_call_label(node)):
+            self.mod.markers.append(Marker(node.lineno, "debugger", dbg, pyfacts.excerpt(ast.unparse(node))))
         func = node.func
         if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "__all__":
             self.mod.dunder_all_partial = True

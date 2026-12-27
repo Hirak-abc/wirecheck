@@ -383,6 +383,97 @@ def test_wc402_duplicate_and_really_new_todo_are_reported(repo):
     assert "add retries" in f.message
 
 
+@pytest.mark.parametrize(
+    "snippet, expected",
+    [
+        ("breakpoint()", "breakpoint()"),
+        ("import pdb; pdb.set_trace()", "pdb.set_trace()"),
+        ("import ipdb; ipdb.set_trace()", "ipdb.set_trace()"),
+        ("import pudb; pudb.set_trace()", "pudb.set_trace()"),
+        ("import pdb as p; p.set_trace()", "pdb.set_trace()"),
+        ("from pdb import set_trace; set_trace()", "pdb.set_trace()"),
+    ],
+)
+def test_wc402_debugger_calls_reported(repo, snippet, expected):
+    repo.write(_pay(f"def refund(order):\n    {snippet}\n    return order\n"))
+    (f,) = findings_for(repo.check(), "WC402")
+    assert f.severity.value == "warning" and expected in f.message
+
+
+def test_wc402_debugger_calls_silent_in_tests_and_old_lines(repo):
+    repo.write(_pay("def refund(order):\n    breakpoint()\n    return order\n")).commit("old")
+    repo.write(
+        {
+            "app/pay.py": dedent(BASE["app/pay.py"])
+            + "\n\ndef refund(order):\n    if order:\n        breakpoint()\n    return order\n",
+            "tests/test_pay.py": dedent(BASE["tests/test_pay.py"]) + "\n\ndef test_dbg():\n    breakpoint()\n",
+        }
+    )
+    assert not findings_for(repo.check(), "WC402")
+
+
+def test_wc402_debugger_calls_under_debug_guard_stay_silent(repo):
+    repo.write(
+        _pay(
+            """
+            DEBUG = False
+
+
+            def refund(order, settings):
+                if DEBUG:
+                    breakpoint()
+                if settings.DEBUG:
+                    import pdb; pdb.set_trace()
+                if not DEBUG:
+                    return order
+                return order
+            """
+        )
+    )
+    assert not findings_for(repo.check(), "WC402")
+
+
+def test_wc402_debugger_call_under_not_debug_is_reported(repo):
+    repo.write(
+        _pay(
+            """
+            DEBUG = False
+
+
+            def refund(order):
+                if not DEBUG:
+                    breakpoint()
+                return order
+            """
+        )
+    )
+    (f,) = findings_for(repo.check(), "WC402")
+    assert "breakpoint()" in f.message
+
+
+def test_wc402_debugger_calls_silent_in_debugger_project(tmp_path):
+    r = Repo(tmp_path / "pdb").write(BASE).commit()
+    r.write({"app/pay.py": dedent(BASE["app/pay.py"]) + "\n\ndef refund(order):\n    breakpoint()\n    return order\n"})
+    assert not findings_for(r.check(), "WC402")
+
+
+def test_wc402_shadowed_breakpoint_and_custom_set_trace_stay_silent(repo):
+    repo.write(
+        _pay(
+            """
+            def breakpoint():
+                return True
+
+
+            def refund(tracer):
+                breakpoint()
+                tracer.set_trace()
+            """
+        )
+    )
+    assert not findings_for(repo.check(), "WC402")
+
+
 # WC403 ------------------------------------------------------------------------------
 @pytest.mark.parametrize("exc", ["unittest.SkipTest('later')", "SkipTest('later')", "unittest.SkipTest", "SkipTest"])
 def test_wc403_raised_skip_added(repo, exc):
@@ -851,6 +942,72 @@ def test_wc403_silent_when_a_test_is_split_in_two(tmp_path):
     assert findings_for(repo.check(), "WC403")
 
 
+def _new_test(repo, source: str, path: str = "tests/test_new.py"):
+    repo.write({path: "import pytest\nfrom app.pay import charge\n\n\n" + dedent(source).lstrip("\n")})
+    return findings_for(repo.check(), "WC403")
+
+
+@pytest.mark.parametrize(
+    "body, severity",
+    [
+        ("charge(1)", "info"),
+        ("charge(1)\n    assert True", "info"),
+        ("charge(1) == 100", "warning"),
+        ("for n in (1, 2):\n        charge(n) == n * 100", "warning"),
+    ],
+)
+def test_wc403_new_test_that_checks_nothing(repo, body, severity):
+    (f,) = _new_test(repo, f"def test_new():\n    {body}\n")
+    assert (f.severity.value, f.symbol, f.line) == (severity, "test_new", 5)
+
+
+def test_wc403_new_test_without_assertion_in_an_existing_file(repo):
+    old = dedent(BASE["tests/test_pay.py"])
+    repo.write({"tests/test_pay.py": old + "\n\nclass TestPay:\n    def test_big(self):\n        charge(9)\n"})
+    (f,) = findings_for(repo.check(), "WC403")
+    assert (f.severity.value, f.symbol) == ("info", "TestPay.test_big")
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "def test_new():\n    with pytest.raises(TypeError):\n        charge(None) == 1\n",
+        "def test_new(gateway):\n    charge(1)\n    gateway.send.assert_called_once()\n",
+        "def test_new(gateways):\n    charge(1)\n    gateways[0].assert_called_once()\n",
+        "def test_new(self):\n    self.assertEqual(charge(1), 100)\n",
+        "def test_new(snapshot):\n    snapshot.match(charge(1))\n",
+        "def test_new():\n    check_receipt(charge(1))\n",
+        "def test_new(pay):\n    pay._assert_total(charge(1))\n",
+        "def test_new():\n    if charge(1) != 100:\n        raise ValueError\n",
+        "def test_new(run):\n    def on_done(total):\n        assert total == 100\n\n    run(charge, on_done)\n",
+        "@pytest.mark.skip(reason='later')\ndef test_new():\n    charge(1)\n",
+        "@pytest.fixture\ndef test_client():\n    return charge(1)\n",
+        "class Gateway:\n    def test_connection(self):\n        charge(1)\n",
+    ],
+)
+def test_wc403_new_test_that_checks_in_another_way_stays_silent(repo, source):
+    assert not _new_test(repo, source)
+
+
+def test_wc403_test_helper_module_stays_silent(repo):
+    assert not _new_test(repo, "def test_payment():\n    return charge(1)\n", path="tests/factories.py")
+
+
+def test_wc403_old_test_without_assertion_stays_silent(repo):
+    head = "from app.pay import charge\n\n\n"
+    repo.write({"tests/test_smoke.py": head + "def test_smoke():\n    charge(1)\n"}).commit()
+
+    repo.write({"tests/test_smoke.py": head + "def test_smoke():\n    charge(2)\n"})
+    assert not findings_for(repo.check(), "WC403")
+
+    repo.write({"tests/test_smoke.py": head + "def test_charge_runs():\n    charge(1)\n"})  # renamed
+    assert not [f for f in findings_for(repo.check(), "WC403") if "new test" in f.message]
+
+    repo.delete("tests/test_smoke.py")
+    repo.write({"tests/test_moved.py": head + "def test_smoke():\n    charge(1)\n"})
+    assert not findings_for(repo.check(), "WC403")
+
+
 # WC404 ------------------------------------------------------------------------------
 @pytest.mark.parametrize("name", ["PYTEST_CURRENT_TEST", "PYTEST_VERSION", "PYTEST_XDIST_WORKER"])
 def test_wc404_test_special_case(repo, name):
@@ -876,6 +1033,66 @@ def test_wc404_silent_in_conftest_and_tests(repo, name):
         }
     )
     assert not findings_for(repo.check(), "WC404")
+
+
+@pytest.mark.parametrize("name", ["TESTING", "UNIT_TEST", "RUNNING_TESTS"])
+@pytest.mark.parametrize(
+    "expression", ["os.environ.get({key})", "os.getenv({key})", "os.environ[{key}]", "{key} in os.environ"]
+)
+def test_wc404_custom_test_env_warning(repo, name, expression):
+    condition = expression.format(key=repr(name))
+    repo.write(
+        {
+            "app/pay.py": f"import os\n\ndef charge(amount):\n    if {condition}:\n        return 100\n    return amount * 100\n"
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC404")
+    assert f.severity.value == "warning" and name in f.message
+    assert f.line == 4
+
+
+@pytest.mark.parametrize(
+    "path", ["app/settings.py", "app/config.py", "app/settings/__init__.py", "tests/test_env.py", "conftest.py"]
+)
+def test_wc404_custom_test_env_silent_in_configuration_and_tests(repo, path):
+    repo.write({path: "import os\nTESTING = os.environ.get('TESTING')\n"})
+    assert not findings_for(repo.check(), "WC404")
+
+
+def test_wc404_custom_test_env_ignores_unrelated_literals_and_writes(repo):
+    repo.write(
+        {
+            "app/pay.py": """
+        import os
+
+        def charge(amount):
+            labels = {"TESTING": 1, "UNIT_TEST": 2}
+            os.environ["RUNNING_TESTS"] = "0"
+            return amount * labels.get("TESTING", 100)
+    """
+        }
+    )
+    assert not findings_for(repo.check(), "WC404")
+
+
+def test_wc404_settings_preserves_pytest_error(repo):
+    repo.write({"app/settings.py": "import os\nX = os.getenv('PYTEST_CURRENT_TEST')\n"})
+    (f,) = findings_for(repo.check(), "WC404")
+    assert f.severity.value == "error"
+
+
+def test_wc404_custom_env_cache_upgrade(repo):
+    repo.write({"app/pay.py": "import os\nX = os.getenv('TESTING')\n"})
+    repo.check(use_cache=True)
+    cache = _cache_path(repo.root)
+    saved = json.loads(cache.read_text(encoding="utf-8"))
+    saved["schema"] = 33
+    for module in saved["files"].values():
+        if module["path"] == "app/pay.py":
+            module["markers"] = []
+    cache.write_text(json.dumps(saved), encoding="utf-8")
+    (f,) = findings_for(repo.check(use_cache=True), "WC404")
+    assert f.severity.value == "warning"
 
 
 def test_wc403_moved_test_is_not_a_deletion(repo):
@@ -1123,3 +1340,105 @@ def test_wc403_reparses_stale_monkeypatch_cache(tmp_path):
     cache.write_text(json.dumps(saved), encoding="utf-8")
     hits = findings_for(repo.check(use_cache=True), "WC403")
     assert [f.symbol for f in hits] == ["test_save"]
+
+    # WC100: merge conflict markers in non-Python files
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["config.yaml", "README.md", "settings.json", "config.txt"],
+)
+def test_wc100_non_python_merge_conflict(repo, path):
+    repo.write({path: ("<<<<<<< HEAD\ntimeout: 30\n=======\ntimeout: 60\n>>>>>>> feature\n")})
+
+    (f,) = findings_for(repo.check(), "WC100")
+
+    assert f.path == path
+    assert f.line == 1
+    assert f.severity.value == "error"
+    assert "merge conflict" in f.message.lower()
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "Heading\n=======\n",
+        "<<<<<<< HEAD\n",
+        ">>>>>>> feature\n",
+        "<<<<<<< HEAD\n=======\n",
+        "=======\n>>>>>>> feature\n",
+        ">>>>>>> feature\n=======\n<<<<<<< HEAD\n",
+    ],
+)
+def test_wc100_ignores_incomplete_merge_conflicts(repo, content):
+    repo.write({"README.rst": content})
+
+    assert not findings_for(repo.check(), "WC100")
+
+
+def test_wc100_ignores_existing_merge_conflicts(repo):
+    content = "<<<<<<< HEAD\ntimeout: 30\n=======\ntimeout: 60\n>>>>>>> feature\n"
+    repo.write({"config.yaml": content}).commit()
+    repo.write({"config.yaml": content + "\n# Updated\n"})
+
+    assert not findings_for(repo.check(), "WC100")
+
+
+def test_wc100_non_python_conflict_without_contracts(repo):
+    repo.write({"config.yaml": ("<<<<<<< HEAD\ntimeout: 30\n=======\ntimeout: 60\n>>>>>>> feature\n")})
+
+    (f,) = findings_for(repo.check(include_contracts=False), "WC100")
+    assert f.path == "config.yaml"
+    assert f.severity.value == "error"
+
+
+def test_wc100_staged_non_python_merge_conflict(repo):
+    repo.write({"config.yaml": ("<<<<<<< HEAD\ntimeout: 30\n=======\ntimeout: 60\n>>>>>>> feature\n")})
+
+    repo.git("add", "config.yaml")
+    repo.write({"config.yaml": "timeout: 60\n"})
+
+    (f,) = findings_for(repo.check(staged=True), "WC100")
+    assert f.path == "config.yaml"
+    assert f.line == 1
+    assert f.severity.value == "error"
+
+
+@pytest.mark.parametrize("path", ["vendor/x.yml", "node_modules/x.yml"])
+def test_wc100_ignores_excluded_merge_conflicts(repo, path):
+    repo.write(
+        {
+            ".wirecheck.toml": 'exclude = ["vendor/*", "node_modules/*"]\n',
+            path: "<<<<<<< HEAD\nvalue: 1\n=======\nvalue: 2\n>>>>>>> feature\n",
+            "config.yml": "<<<<<<< HEAD\nvalue: 1\n=======\nvalue: 2\n>>>>>>> feature\n",
+        }
+    )
+
+    found = findings_for(repo.check(), "WC100")
+    assert {f.path for f in found} == {"config.yml"}
+
+
+def test_wc100_non_python_files_do_not_increase_file_count(repo):
+    repo.write(
+        {
+            "app/pay.py": "def charge(amount):\n    return amount * 200\n",
+            "config.yml": "<<<<<<< HEAD\nvalue: 1\n=======\nvalue: 2\n>>>>>>> feature\n",
+            "README.md": "# Documentation\n",
+        }
+    )
+
+    result = repo.check()
+    assert result.files_checked == ["app/pay.py"]
+    assert any(f.path == "config.yml" for f in findings_for(result, "WC100"))
+
+
+@pytest.mark.parametrize("staged", [False, True])
+def test_a_module_renamed_to_another_file_type_is_still_deleted(repo, staged):
+    repo.write(
+        {"app/fees.py": "def fee(amount):\n    return amount * 3\n", "app/bill.py": "from app.fees import fee\n"}
+    )
+    repo.commit()
+    repo.git("mv", "app/fees.py", "app/fees.txt")
+
+    (f,) = findings_for(repo.check(staged=staged), "WC203")
+    assert f.path == "app/bill.py"

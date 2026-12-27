@@ -78,6 +78,10 @@ def is_notebook(path: str) -> bool:
     return path.endswith(".ipynb")
 
 
+def has_code(path: str) -> bool:
+    return path.endswith(".py") or is_notebook(path)
+
+
 @dataclass
 class ChangeSet:
     base: str | None
@@ -525,9 +529,15 @@ def collect_at_root(
             old_is_file = new_is_file = e.new is not None
         old = e.old if old_is_file and keep(e.old) else None
         new = e.new if new_is_file and keep(e.new) else None
-        if old is not None and new is not None and is_notebook(old) != is_notebook(new):
-            # Converted, for example by jupytext: the module is gone, and the new file has no base to compare with.
-            if not is_notebook(old):
+        if (
+            old is not None
+            and new is not None
+            and Path(old).suffix != Path(new).suffix
+            and (has_code(old) or has_code(new))
+        ):
+            # `a.py` renamed to `a.txt`, or converted to a notebook by jupytext: the module is gone, and the
+            # new file is not a version of it.
+            if old.endswith(".py"):
                 cs.deleted_files.add(old)
                 cs.base_sources[old] = None  # filled below
             old = None

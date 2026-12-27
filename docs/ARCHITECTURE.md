@@ -174,7 +174,7 @@ Each mined contract has `(value, support, confidence)` and is enforced only abov
 | WC102 unknown-package | error | a third-party import that is not stdlib, not declared, not installed (warning if installed but undeclared) |
 | WC103 unresolved-module-attribute | error | `mod.X` where `mod` is a project module without `X` |
 | WC104 undefined-name | error | a name used in new code that no visible scope binds and that is not a builtin |
-| WC105 unknown-member | error | `self.x`, `obj.x` or `self.dep.x` where the receiver's project class (with its project bases) has no such method or attribute |
+| WC105 unknown-member | error | `self.x`, `obj.x` or `self.dep.x` where the receiver's project class (with its project bases) has no such method or attribute, or `obj.x = ...` on a property with no setter |
 
 **Interface (WC2xx)**
 
@@ -202,7 +202,7 @@ Each mined contract has `(value, support, confidence)` and is enforced only abov
 | --- | --- | --- |
 | WC401 placeholder-implementation | error | a new non-abstract function whose body is only `pass`, `...`, a docstring, or `raise NotImplementedError`, or an existing one the change gutted to such a body |
 | WC402 give-up-marker | warning | new comments or strings such as `TODO`, `FIXME`, "in a real implementation", "for simplicity", "placeholder", "mock data" |
-| WC403 test-weakened | error | the change adds a skip or xfail (also via `pytestmark`), removes assertions from a test, or deletes a test function |
+| WC403 test-weakened | error | the change adds a skip or xfail (also via `pytestmark`), removes assertions from a test, or deletes a test function; a new test without an assertion is info |
 | WC404 test-special-casing | error | new library code that branches on being under test (`PYTEST_CURRENT_TEST`, `"pytest" in sys.modules`, …) |
 
 **Style (WC5xx, optional)**
@@ -228,7 +228,7 @@ With Git available, only the final diff supplies evidence for changed code.
 | Rule | Default | Fires when |
 | --- | --- | --- |
 | WC601 unbacked-claim | warning | the expected change is absent or the most recent test run predates an edit |
-| WC602 contradicted-claim | error | the report conflicts with a test result, a task with no recognized test run or a broken caller |
+| WC602 contradicted-claim | error | the report conflicts with a test result, a task with no recognized test run, a broken caller or a new package in a requirements file |
 
 `CheckResult.claim_verdicts` carries the evidence for each claim. Text, Markdown and
 JSON expose those verdicts independently of the findings that set the exit code.

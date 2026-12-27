@@ -66,8 +66,21 @@ def _stand_in(kind: str, noun: str) -> str:
 
 
 _GIVE_UP_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
-    ("TODO", re.compile(r"(?<![A-Za-z])(?:TODO|FIXME)(?![A-Za-z])", re.IGNORECASE)),
-    ("XXX/HACK", re.compile(r"(?<![A-Za-z])(?:XXX|HACK)(?![A-Za-z])")),
+    (
+        "TODO",
+        re.compile(
+            r"(?<![A-Za-z])(?:TODO|FIXME)(?![A-Za-z])"
+            r"|(?m:^[^\w\n]*WIP\b(?:\s*[:;,(\u2013\u2014-]|\s*$))",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "XXX/HACK",
+        re.compile(
+            r"(?<![A-Za-z])(?:XXX|HACK)(?![A-Za-z])"
+            r"|(?i:\bquick hack until (?:the )?api is ready\b)"
+        ),
+    ),
     (
         "in a real implementation",
         re.compile(
@@ -112,7 +125,8 @@ _GIVE_UP_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "you would implement",
         re.compile(
-            r"\byou (?:would|will|should|may|might|can) (?:need to |want to )?(?:implement|replace|add|plug in)\b",
+            r"\byou (?:would|will|should|may|might|can) (?:need to |want to )?(?:implement|replace|add|plug in)\b"
+            r"|\bleft as an exercise\b",
             re.IGNORECASE,
         ),
     ),
@@ -128,7 +142,8 @@ _GIVE_UP_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "rest unchanged",
         re.compile(
-            r"\brest of (?:the )?(?:code|file|function|implementation) (?:remains|stays|is) (?:the same|unchanged)\b",
+            r"\brest of (?:the )?(?:code|file|function|implementation) (?:remains|stays|is) (?:the same|unchanged)\b"
+            rf"|^[^\w\n]*(?:\.\.\.|…)[^\n]*\(\s*unchanged\s*\)(?={_LINE_END})",
             re.IGNORECASE,
         ),
     ),
@@ -395,6 +410,37 @@ def test_facts(node: FunctionNode) -> tuple[int, list[str]]:
         elif isinstance(sub, ast.withitem):
             pass
     return asserts, skips
+
+
+_CHECK_NAME = re.compile(r"assert|check|snapshot", re.IGNORECASE)
+
+
+def unchecked_test(node: FunctionNode) -> str:
+    """How a test without counted assertions checks nothing: "bare-compare", "no-assert", or "" when it may check.
+
+    Wider than `test_facts`, which compares two versions of a test: a helper named `check_total`, a snapshot
+    fixture, a raised exception and an assertion in a nested function are all enough to stay silent.
+    """
+    args = node.args
+    if any(_CHECK_NAME.search(a.arg) for a in args.posonlyargs + args.args + args.kwonlyargs):
+        return ""
+    ignored = _unreachable_assertions(node.body)
+    for sub in (n for stmt in node.body for n in ast.walk(stmt)):
+        if id(sub) in ignored:
+            continue
+        if isinstance(sub, ast.Raise):
+            return ""
+        if isinstance(sub, ast.Assert) and not (isinstance(sub.test, ast.Constant) and sub.test.value):
+            return ""
+        if isinstance(sub, ast.Call):
+            # Not `dotted`, which has no name for `mocks[0].assert_called()`.
+            func = sub.func
+            name = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else ""
+            if _CHECK_NAME.search(name) or name in ("raises", "warns", "fail", "expect"):
+                return ""
+    if any(isinstance(sub, ast.Expr) and isinstance(sub.value, ast.Compare) for sub in _walk_own(node.body)):
+        return "bare-compare"
+    return "no-assert"
 
 
 _CONTEXT_ASSERT_METHODS = {
@@ -815,6 +861,10 @@ def class_info(node: ast.ClassDef) -> ClassInfo:
                 kind = "property"
             info.methods[stmt.name] = param_spec(stmt.args)
             info.method_kinds[stmt.name] = kind
+            if decos == {"property"}:
+                info.read_only.add(stmt.name)
+            elif not decos & {f"{stmt.name}.getter", f"{stmt.name}.deleter"}:
+                info.read_only.discard(stmt.name)  # a setter, or a new definition of the name
             _collect_self_stores(stmt, info, candidates, declared)
         elif isinstance(stmt, ast.Assign):
             for t in stmt.targets:
@@ -854,6 +904,8 @@ def class_info(node: ast.ClassDef) -> ClassInfo:
             for n in ast.walk(stmt):
                 if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
                     info.class_attrs.add(n.id)
+                elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    info.read_only.discard(n.name)  # under `if` or `try`, this may be the setter
     if "__getattr__" in info.methods or "__getattribute__" in info.methods:
         info.dynamic = True
     info.attr_types = attribute_types(declared, candidates)
@@ -1133,6 +1185,15 @@ def expects_call_error(node: ast.With | ast.AsyncWith) -> bool:
 
     A test that asserts a call fails with TypeError makes a bad call on purpose.
     """
+    return _expects_raise(node, _CALL_ERRORS)
+
+
+def expects_attribute_error(node: ast.With | ast.AsyncWith) -> bool:
+    """`with pytest.raises(AttributeError):` and friends: a test makes a bad assignment on purpose."""
+    return _expects_raise(node, {"AttributeError", "Exception", "BaseException"})
+
+
+def _expects_raise(node: ast.With | ast.AsyncWith, errors: set[str]) -> bool:
     for item in node.items:
         call = item.context_expr
         if not isinstance(call, ast.Call) or not call.args:
@@ -1142,7 +1203,7 @@ def expects_call_error(node: ast.With | ast.AsyncWith) -> bool:
             continue
         first = call.args[0]
         elts = first.elts if isinstance(first, ast.Tuple) else [first]
-        if any(dotted(e).rsplit(".", 1)[-1] in _CALL_ERRORS for e in elts):
+        if any(dotted(e).rsplit(".", 1)[-1] in errors for e in elts):
             return True
     return False
 
@@ -1351,6 +1412,31 @@ def pytest_module_skip(body: list[ast.stmt]) -> bool:
 PYTEST_ENV_VARS = {"PYTEST_CURRENT_TEST", "PYTEST_VERSION", "PYTEST_XDIST_WORKER"}  # wirecheck: ignore[WC404]
 
 
+CUSTOM_TEST_ENV_VARS = {"TESTING", "UNIT_TEST", "RUNNING_TESTS"}
+
+
+def custom_test_env_key(node: ast.AST) -> ast.Constant | None:
+    """Recognize literal keys in direct environment reads, not arbitrary strings."""
+    key = None
+    if isinstance(node, ast.Call) and dotted(node.func) in {"os.environ.get", "os.getenv"}:
+        if node.args:
+            key = node.args[0]
+        else:
+            key = next((kw.value for kw in node.keywords if kw.arg == "key"), None)
+    elif isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load) and dotted(node.value) == "os.environ":
+        key = node.slice
+    elif (
+        isinstance(node, ast.Compare)
+        and len(node.ops) == 1
+        and isinstance(node.ops[0], (ast.In, ast.NotIn))
+        and dotted(node.comparators[0]) == "os.environ"
+    ):
+        key = node.left
+    if isinstance(key, ast.Constant) and key.value in CUSTOM_TEST_ENV_VARS:
+        return key
+    return None
+
+
 def is_test_special_case(node: ast.AST) -> bool:
     """`os.environ.get("PYTEST_CURRENT_TEST")`, `"pytest" in sys.modules` and friends."""
     if isinstance(node, ast.Constant) and node.value in PYTEST_ENV_VARS:
@@ -1369,4 +1455,18 @@ def is_test_special_case(node: ast.AST) -> bool:
             for n in [node.left, *node.comparators]
         ) and consts & {"pytest"}:
             return True  # `sys.argv[1] == "test"` is usually a CLI subcommand, so only pytest counts
+    return False
+
+
+DEBUGGER_MODULES = frozenset({"pdb", "ipdb", "pudb"})
+
+
+def is_debug_guard(test: ast.expr) -> bool:
+    """True for `if DEBUG:`, `if settings.DEBUG:`, or `if DEBUG and ...:`."""
+    if isinstance(test, ast.Name):
+        return test.id.lower() in ("debug", "is_debug")
+    if isinstance(test, ast.Attribute):
+        return test.attr.lower() in ("debug", "is_debug")
+    if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
+        return any(is_debug_guard(v) for v in test.values)
     return False

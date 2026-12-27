@@ -157,7 +157,8 @@ RULE_DOCS = {
     "WC104": "A name is used that is never defined, imported or a builtin in that module. "
     "Example: calling `slugify(title)` without importing it.",
     "WC105": "A method or attribute is used on an object whose project class does not have it. "
-    "Example: `self.repo.find_by_email(e)` when UserRepository only has `get_by_email`.",
+    "Example: `self.repo.find_by_email(e)` when UserRepository only has `get_by_email`. "
+    "Also an assignment to a property that has no setter.",
     "WC201": "A project function, method or class is called with arguments it does not accept: an unknown "
     "keyword, too many positional arguments, or a missing required argument. "
     "Example: `create_user(email, role='admin')` when the signature is `create_user(email, name=None)`.",
@@ -184,7 +185,8 @@ RULE_DOCS = {
     "WC402": "New comments or docstrings show the work was left unfinished or faked: TODO, 'in a real "
     "implementation', 'for simplicity', 'placeholder', 'mock data', '... existing code ...'.",
     "WC403": "The change weakens tests: deletes a test, adds skip/xfail, removes assertions, or monkeypatches a "
-    "function and asserts directly on it. Example: adding `@pytest.mark.skip` to the failing test.",
+    "function and asserts directly on it. A new test without any assertion is reported as info. "
+    "Example: adding `@pytest.mark.skip` to the failing test.",
     "WC404": "Library code checks whether it runs under a test, a classic way to fake a passing test. "
     "Example: `if os.environ.get('PYTEST_CURRENT_TEST'): return 42`.",
     "WC501": "A new name breaks the naming style the project consistently uses for that kind of symbol. "
