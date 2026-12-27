@@ -117,8 +117,17 @@ def _diff_evidence(root: Path, base: str | None, staged: bool) -> claims.Evidenc
                 data = path.read_bytes()
                 text = "" if b"\x00" in data[:8000] else data.decode("utf-8-sig", "replace")
                 ev.files.append(claims.FileDiff(path=rel, status="added", added=text.splitlines()))
-        if base and claims.changes_requirements(ev.files):
+        reqs = [
+            f
+            for f in ev.files
+            if f.added and claims.is_requirements(f.path) and (staged or not (root / f.path).is_symlink())
+        ]
+        if base and reqs:
             ev.known_dependencies = declared_at(root, base)
+        staged_texts = gitdiff.read_blobs(root, [f":{f.path}" for f in reqs]) if staged else {}
+        for f in reqs:
+            raw = staged_texts.get(f":{f.path}") if staged else (root / f.path).read_bytes()
+            f.text = None if raw is None else gitdiff.decode_text(raw)
     except (gitdiff.GitError, OSError):
         ev.truncated = True
     return ev

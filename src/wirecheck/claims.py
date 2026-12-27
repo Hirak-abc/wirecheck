@@ -43,6 +43,8 @@ class FileDiff:
     added: list[str] = field(default_factory=list)
     removed: list[str] = field(default_factory=list)
     old_path: str = ""  # renamed: the path before the rename
+    text: str | None = None  # the whole file after the change; read for requirements files only
+    overwritten: bool = False  # written as a whole, and the content before is not known
 
 
 @dataclass
@@ -346,6 +348,8 @@ def read_transcript(path: str | Path) -> tuple[str, list[FileDiff], list[TestRun
             for key in ("new_string", "content", "new_source"):
                 if isinstance(edit.get(key), str):
                     fd.added.extend(edit[key].splitlines())
+            if isinstance(edit.get("content"), str):
+                fd.overwritten = True
             if isinstance(edit.get("old_string"), str):
                 fd.removed.extend(edit["old_string"].splitlines())
     runs = []
@@ -680,8 +684,39 @@ def _closest(name: str, text: str) -> str | None:
 _REQUIREMENTS = re.compile(r"(^|/)[^/]*requirements[^/]*\.txt$|(^|/)requirements/[^/]+\.txt$", re.IGNORECASE)
 
 
-def changes_requirements(files: list[FileDiff]) -> bool:
-    return any(f.added and _REQUIREMENTS.search(f.path) for f in files)
+_TEST_DATA = re.compile(r"(^|/)(?:(?:__)?fixtures?(?:__)?|test[-_]?data|tests?/data)/", re.IGNORECASE)
+_PACKAGE = re.compile(r"[A-Za-z0-9][\w.-]*(?:\[[^\]]*\])?")
+
+
+def is_requirements(path: str) -> bool:
+    path = path.replace("\\", "/")
+    return bool(_REQUIREMENTS.search(path)) and not _TEST_DATA.search(path)
+
+
+def _brought_along(lines: list[str]) -> set[str]:
+    """Packages that are only there for other packages, by the `# via` comments of pip-compile and uv."""
+    entries: list[tuple[set[str], list[str]]] = []  # names, and who asked for them
+    in_via = False
+    for line in lines:
+        if names := _names_from_requirements([line]):
+            entries.append((names, []))
+            in_via = False
+        elif not line[:1].isspace():  # the comment of an entry is indented
+            in_via = False
+            continue
+        comment = line.partition("#")[2].strip()
+        if m := re.match(r"via\b(.*)", comment):
+            in_via, comment = True, m.group(1)
+        if in_via and entries:
+            sources = [s.strip() for s in comment.split(",")]
+            entries[-1][1].extend(s for s in sources if s and not s.startswith("-c "))  # a constraint asks for nothing
+    along: set[str] = set()
+    asked: set[str] = set()
+    for names, sources in entries:
+        # `-r requirements.in` and `shop (pyproject.toml)` are a person's choice, `requests` is a package.
+        only_packages = bool(sources) and all(_PACKAGE.fullmatch(s) for s in sources)
+        (along if only_packages else asked).update(names)
+    return along - asked
 
 
 _WHOLE_SUITE = re.compile(r"\b(?:all|every|full|entire|whole)\b", re.I)
@@ -806,11 +841,14 @@ def verify(claim: Claim, ev: Evidence) -> Verdict:
             return Verdict(claim, "contradicted", f"{f.path}:{f.line} {f.message}")
         return Verdict(claim, "unknown", "no broken caller found")
     if claim.kind == "no_deps":
-        reqs = [f for f in files if _REQUIREMENTS.search(f.path)]
+        reqs = [f for f in files if is_requirements(f.path)]
+        if any(f.overwritten for f in reqs):
+            return Verdict(claim, "unknown", "a requirements file was rewritten and its old content is not known")
         # A new version or a move to another file is not a new package.
         old = ev.known_dependencies.union(*(_names_from_requirements(f.removed) for f in reqs))
         for f in reqs:
-            if new := sorted(_names_from_requirements(f.added) - old):
+            along = _brought_along(f.added if f.text is None else f.text.splitlines())
+            if new := sorted(_names_from_requirements(f.added) - old - along):
                 return Verdict(claim, "contradicted", f"`{f.path}` adds {', '.join(f'`{n}`' for n in new[:3])}")
         return Verdict(claim, "unknown", "no new package in a requirements file; other manifests are not compared")
     return Verdict(claim, "unknown", "")
