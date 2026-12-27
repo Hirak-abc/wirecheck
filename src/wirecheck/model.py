@@ -275,9 +275,21 @@ class Finding:
     message: str
     hint: str = ""
     symbol: str = ""
+    # In a notebook, `line` is a line of the JSON file. People see cells, counted from 1 over all cells.
+    cell: int = 0
+    cell_line: int = 0
+
+    @property
+    def cell_label(self) -> str:
+        return f"cell {self.cell}, line {self.cell_line}" if self.cell else ""
+
+    @property
+    def located_message(self) -> str:
+        """The message, led by the cell and its line in a notebook."""
+        return f"{self.cell_label}: {self.message}" if self.cell else self.message
 
     def to_dict(self) -> dict:
-        return {
+        data = {
             "rule": self.rule,
             "severity": self.severity.value,
             "path": self.path,
@@ -286,3 +298,6 @@ class Finding:
             "hint": self.hint,
             "symbol": self.symbol,
         }
+        if self.cell:
+            data.update(cell=self.cell, cell_line=self.cell_line)
+        return data

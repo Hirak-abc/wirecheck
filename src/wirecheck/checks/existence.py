@@ -188,7 +188,7 @@ def unknowable_module(ctx: CheckContext, dotted: str) -> bool:
 def unresolved_imports(ctx: CheckContext) -> Iterator[Finding]:
     """WC101: imports of project modules or names that do not exist."""
     idx = ctx.index
-    for m in ctx.changed_modules():
+    for m in (*ctx.changed_modules(), *ctx.changed_notebooks()):
         for imp in m.imports:
             if imp.in_try or not ctx.is_new_line(m, imp.line) or not idx.is_project_module(imp.module):
                 continue

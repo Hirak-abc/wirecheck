@@ -6,7 +6,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import claims, gitdiff
+from . import claims, gitdiff, notebook
 from .checks import CheckContext, build_base_modules, run_checks
 from .config import Config, load_config
 from .conventions import Conventions, find_hubs, mine
@@ -70,7 +70,7 @@ def _collect(
             missing = _missing_paths(root, paths, set())
             if missing:
                 raise ValueError("no such path: " + ", ".join(missing))
-        listed = [p for p in list_files(root, cfg) if p.endswith(".py")]
+        listed = [p for p in list_files(root, cfg) if p.endswith(".py") or gitdiff.is_notebook(p)]
         if paths is not None:
             wanted = gitdiff._normalise_paths(root, paths)
             listed = [p for p in listed if gitdiff._selected(p, wanted)]
@@ -82,6 +82,27 @@ def _collect(
         if missing:
             raise ValueError("no such path: " + ", ".join(missing))
     return changes, True
+
+
+def _load_notebooks(root: Path, cfg: Config, changes: ChangeSet) -> dict[str, notebook.Notebook]:
+    """The changed notebooks. Nothing imports a notebook, so the index does not need the others.
+
+    `max_file_bytes` does not apply: a few plots in the outputs exceed it, however short the code is.
+    """
+    out = {}
+    for path in changes.changed_notebooks:
+        if cfg.is_excluded(path):
+            continue
+        text = changes.current_sources.get(path)
+        if text is None:
+            try:
+                text = gitdiff.decode_source((root / path).read_bytes())
+            except OSError:
+                continue
+        loaded = notebook.load(text, path, changes.base_sources.get(path))
+        if loaded is not None:
+            out[path] = loaded
+    return out
 
 
 def _diff_evidence(root: Path, base: str | None, staged: bool) -> claims.Evidence:
@@ -277,23 +298,25 @@ def run_check(
             root, index.top_packages, cfg.known_packages, manifest_dirs=index.manifests, staged_tree=tree
         ),
         base_modules=build_base_modules(index, changes),
+        notebooks=_load_notebooks(root, cfg, changes),
         hubs=find_hubs(index, set(changes.new_files)),
         history_loader=_history_loader(root, use_cache) if has_git else None,
         touched=changes.touched if has_git else None,
     )
     contracts.hubs = ctx.hubs
-    findings = run_checks(ctx, rules) if changed or changes.deleted_files else []
+    checked = sorted(changes.added_lines)
+    findings = run_checks(ctx, rules) if checked or changes.deleted_files else []
     verdicts = None
     if report is not None or transcript is not None:
         verdicts = _check_claims(root, cfg, changes, has_git, findings, report, transcript, rules, report_path)
     index.save_cache()
     stats = dict(index.stats)
-    stats.update({"changed_files": len(changed), "deleted_files": len(changes.deleted_files)})
+    stats.update({"changed_files": len(checked), "deleted_files": len(changes.deleted_files)})
     return CheckResult(
         root=root,
         base=changes.base,
         findings=findings,
-        files_checked=sorted(changed),
+        files_checked=checked,
         duration_s=round(time.perf_counter() - started, 4),
         stats=stats,
         contracts=contracts,

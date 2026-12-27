@@ -32,6 +32,8 @@ DEFAULT_EXCLUDE = [
     "node_modules/*",
     "*.egg-info/*",
     "*/__pycache__/*",
+    ".ipynb_checkpoints/*",
+    "*/.ipynb_checkpoints/*",
     ".wirecheck/*",
     "site-packages/*",
     "*/site-packages/*",

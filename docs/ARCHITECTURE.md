@@ -126,6 +126,15 @@ One `ast` pass per file. Records:
 * CLI and hook checks can skip building this index when the Git diff contains no Python
   changes or deletions. Report verification still runs on the cross-language diff.
 
+### B2. Notebooks (`notebook.py`)
+* A changed `.ipynb` file becomes one module: its code cells joined, with a map from each line to the cell, the line in
+  the cell and the line in the JSON file. Findings and ignore comments work on that map.
+* Magics and shell lines are taken out. A cell in another language (`%%bash`) or one that does not parse is skipped alone.
+* Added lines come from comparing the code of the base version with the code now. Git's added lines count JSON, where
+  a line gets a comma when another one follows, and `nbstripout` makes git count a different file than the one on disk.
+* A notebook that writes a `.py` file (`%%writefile`) or runs `git clone` is not judged: its imports may find that code.
+* Only rules that ask for `changed_notebooks()` see notebooks, for now WC101. They are not part of the index.
+
 ### C. Configuration (`config.py`)
 `[tool.wirecheck]` or `.wirecheck.toml`: source roots, extra entry points, rule selection
 and severities, thresholds, `fail_on`.

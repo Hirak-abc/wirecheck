@@ -3,6 +3,9 @@
 ## Unreleased
 
 **New**
+- WC101 checks the code cells of changed Jupyter notebooks and shows the cell and its line (#279). The other rules do
+  not read notebooks yet. New Claude Code hooks also run after `NotebookEdit`; for a hook you already have, add it to the
+  `matcher`.
 - WC202 warns about an old call that passes parameters by position after they changed places (#260).
 - `# wirecheck: ignore-file` before the first statement silences a whole file, `# wirecheck: ignore-file[WC104]` only
   the named rules (#213).
