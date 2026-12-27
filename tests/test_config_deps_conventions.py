@@ -468,6 +468,23 @@ def test_requirements_follows_r_and_requirement_includes(tmp_path):
     assert "should-not-be-read" not in names
 
 
+def test_requirements_include_without_a_known_extension(tmp_path):
+    # pip reads `-r deps/base` whatever the name, so its lines count as declared.
+    write(
+        tmp_path,
+        {
+            "requirements.txt": "-r deps/base\n-r deps/base.reqs\n-r pyproject.toml\n",
+            "deps/base": "polars\n-r nested/extra\n",
+            "deps/base.reqs": "httpx\n",
+            "deps/nested/extra": "duckdb\n",
+            "pyproject.toml": '[project]\nname = "shop"\ndependencies = ["attrs>=23"]\n',
+        },
+    )
+    names = declared_distributions(tmp_path)
+    assert {"polars", "httpx", "duckdb", "attrs"} <= names
+    assert "shop" not in names
+
+
 def test_requirements_include_in_staged_tree(tmp_path):
     import subprocess
 
@@ -486,6 +503,28 @@ def test_requirements_include_in_staged_tree(tmp_path):
     # Remove working-tree files to prove reads come from the git index.
     (tmp_path / "deps" / "base.txt").unlink()
     (tmp_path / "deps" / "loop.txt").unlink()
+    oracle = DependencyOracle(tmp_path, set(), staged_tree=StagedTree.load(tmp_path))
+    assert {"polars", "duckdb"} <= oracle.declared
+
+
+def test_requirements_include_without_extension_in_staged_tree(tmp_path):
+    import subprocess
+
+    from wirecheck.gitdiff import StagedTree
+
+    write(
+        tmp_path,
+        {
+            "requirements.txt": "-r deps/base\n",
+            "deps/base": "polars\n-r nested/extra\n",
+            "deps/nested/extra": "duckdb\n",
+        },
+    )
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "add", "."], check=True)
+    # Remove working-tree files to prove reads come from the git index.
+    (tmp_path / "deps" / "base").unlink()
+    (tmp_path / "deps" / "nested" / "extra").unlink()
     oracle = DependencyOracle(tmp_path, set(), staged_tree=StagedTree.load(tmp_path))
     assert {"polars", "duckdb"} <= oracle.declared
 

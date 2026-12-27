@@ -618,6 +618,25 @@ def declared_distributions(root: Path) -> set[str]:
     return _parse_manifests(_manifest_files(root))
 
 
+#: Manifests that a `-r` line can name but that are never a requirements file.
+_NOT_REQUIREMENTS = frozenset(
+    {"setup.py", "setup.cfg", "pyproject.toml", "Pipfile", "tox.ini", "noxfile.py", "manifest.json"}
+)
+
+
+def _requirement_includes_in(files: dict[str, str]) -> set[str]:
+    """Paths a manifest in *files* points to with `-r`, whatever their name."""
+    reached: set[str] = set()
+    for path, text in files.items():
+        base = PurePosixPath(path).parent
+        for inc in _included_files(path, text):
+            inc_path = PurePosixPath(posixpath.normpath((base / inc).as_posix()))
+            if inc_path.is_absolute() or ".." in inc_path.parts:
+                continue  # outside the repository
+            reached.add(inc_path.as_posix())
+    return reached
+
+
 def _parse_manifests(files: dict[str, str]) -> set[str]:
     names: set[str] = set()
     hatch_envs: object = None
@@ -666,9 +685,13 @@ def _parse_manifests(files: dict[str, str]) -> set[str]:
         names |= _names_from_requirements(nox_specs)
         dynamic_files.extend(nox_includes)
     dynamic = tuple(posixpath.normpath(f) for f in dynamic_files)
+    reached = _requirement_includes_in(files)
     for path, text in files.items():
         # The path may start at the repository root, above this manifest's directory.
         if path.endswith((".txt", ".in", ".lock")) or f"/{path}".endswith(tuple(f"/{f}" for f in dynamic)):
+            names |= _names_from_requirements(text.splitlines())
+        elif path in reached and PurePosixPath(path).name not in _NOT_REQUIREMENTS:
+            # pip reads every file reached with `-r`, whatever its name.
             names |= _names_from_requirements(text.splitlines())
     if "setup.cfg" in files:
         config = configparser.ConfigParser(interpolation=None)

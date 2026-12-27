@@ -1405,6 +1405,91 @@ def test_uvx_with_options_is_still_only_a_possible_test_run():
     assert C._test_command("uvx --from pytest pytest -k cart") == ("uvx", False, False)
 
 
+# CLI option claims (issue #277)
+@pytest.mark.parametrize(
+    "message, target",
+    [
+        ("Added a `--verbose` flag", "--verbose"),
+        ("Added `--dry-run` option", "--dry-run"),
+        ("Added `--timeout=30`", "--timeout"),
+        ("Added `--timeout 30`", "--timeout"),
+        ("Added a `--verbose` flag with a value", "--verbose"),
+    ],
+)
+def test_cli_option_claim_extraction(message, target):
+    assert ("cli_option", "add", target) in kinds(message)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        'parser.add_argument("--verbose")',
+        'program.option("--verbose")',
+        "tool --verbose",
+        "tool --verbose=true",
+    ],
+)
+def test_cli_option_claim_backed(line):
+    evidence = ev(C.FileDiff("cli.py", added=[line]))
+    verdicts, findings = C.check_report("Added a `--verbose` flag", evidence)
+    assert [v.status for v in verdicts] == ["backed"]
+    assert findings == []
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        'parser.add_argument("--verbose-log")',
+        'parser.add_argument("--verbose_extra")',
+        'parser.add_argument("--no-verbose")',
+        'parser.add_argument("--verbosity")',
+    ],
+)
+def test_cli_option_claim_requires_exact_match(line):
+    evidence = ev(C.FileDiff("cli.py", added=[line]))
+    assert bad("Added a `--verbose` flag", evidence) == ["WC601"]
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Run it with `--verbose`",
+        "Use `--verbose` for debugging",
+        "Will add `--verbose`",
+        "Did not add `--verbose`",
+        "Added logging with `--verbose`",
+    ],
+)
+def test_cli_option_usage_is_not_a_claim(message):
+    assert not any(c.kind == "cli_option" for c in C.extract_claims(message))
+
+
+@pytest.mark.parametrize(
+    "path, line",
+    [
+        ("cli.py", "def main(dry_run: bool = False):"),  # Typer
+        ("main.go", 'dry := flag.Bool("dry-run", false, "only print")'),
+        ("main.rs", "    dry_run: bool,"),  # clap
+        ("cli.js", '.option("dry-run", {type: "boolean"})'),  # yargs
+    ],
+)
+def test_cli_option_built_from_a_name_is_unknown(path, line):
+    verdicts, findings = C.check_report("Added a `--dry-run` flag", ev(C.FileDiff(path, added=[line])))
+    assert [v.status for v in verdicts] == ["unknown"]
+    assert findings == []
+
+
+def test_cli_option_removed_line_is_not_evidence():
+    evidence = ev(C.FileDiff("cli.py", removed=['"--verbose"']))
+    assert bad("Added `--verbose`", evidence) == ["WC601"]
+
+
+def test_cli_option_truncated_evidence_is_unknown():
+    verdicts, findings = C.check_report("Added `--verbose`", ev(truncated=True))
+    assert [v.status for v in verdicts] == ["unknown"]
+    assert findings == []
+
+
 # ------------------------------------------------------- ruff and mypy (issue #274)
 _RUFF_OK = "All checks passed!"
 _RUFF_BAD = "F401 [*] `os` imported but unused\n --> app.py:1:8\n\nFound 1 error."
