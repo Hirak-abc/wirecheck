@@ -161,7 +161,8 @@ _ONE_TEST_FILE = re.compile(r"::|(?:^|[/\\])(?:test_[^/\\]*|[^/\\]*_test)\.(?:py
 _PROSE = (".md", ".rst", ".txt", ".adoc")
 _TEST_FAILED = re.compile(
     r"\b[1-9]\d* (?:failed|errors?|failures?)\b|^FAILED\b|^ERROR\b|test result: FAILED|"
-    r"^[ \t]*[1-9]\d* failing\s*$|"  # Mocha: a line of its own, unlike a test title that ends in "2 failing"
+    r"^[ \t]*[1-9]\d* (?:fail|failing)\s*$|"  # Bun and Mocha: a line of its own, unlike a test title ending in "2 failing"
+    r"\b[1-9]\d* tests? failed out of [1-9]\d*\b|"  # CTest summary
     r"^FAIL\b|^--- FAIL|^Failed!|^[#ℹ] fail [1-9]|\bAssertionError\b|\bnpm ERR!|exit code [1-9]|(?:Failures|Errors):\s*[1-9]",
     re.MULTILINE,
 )
@@ -176,7 +177,11 @@ _JS_TOTALS = re.compile(r"^\s*Tests:?\s+(.*\b[1-9]\d* (?:passed|failed)\b.*)$", 
 _TEST_PASSED = re.compile(
     r"\b[1-9]\d* (?:passed|passing|successes)\b|^OK(?:\s|$)|^ok\s+(?!\| 0 passed)|^PASS\b|"
     r"test result: ok(?!\. 0 passed)|"
-    r"^Tests run: [1-9]\d*, Failures: 0, Errors: 0|^BUILD SUCCESS(?:FUL)?\b|^Passed!|^[#ℹ] pass [1-9]",
+    r"^Tests run: [1-9]\d*, Failures: 0, Errors: 0|^BUILD SUCCESS(?:FUL)?\b|^Passed!|^[#ℹ] pass [1-9]|"
+    r"^[ \t]*[1-9]\d* pass\s*$|"  # Bun summary line
+    r"\b[1-9]\d* examples?, 0 failures\b|"  # RSpec summary
+    r"\b100% tests passed, 0 tests failed out of [1-9]\d*\b|"  # CTest summary
+    r"\bExecuted [1-9]\d* tests?, with (?:\d+ tests? skipped and )?0 failures\b",  # Swift XCTest summary
     re.MULTILINE,
 )
 _DRY_RUN = {"--version", "-V", "--help", "-h", "--collect-only", "--co", "--listTests", "--dry-run", "--no-run"}
@@ -612,7 +617,7 @@ _EXTS = (
     r"java|kt|rb|php|sh|txt|html|css|scss|sql|c|h|cpp|hpp|cs|swift|lock|in|"
     r"vue|svelte|ipynb|proto|tf|xml|gradle|csv|graphql|ps1|svg|(?<=env\.)example"  # `shop.example` is a host
 )
-_PATH = re.compile(rf"`?((?:[\w.@-]+/)*\.?[\w@-][\w.@-]*\.(?:{_EXTS}))`?(?![\w/])")
+_PATH = re.compile(rf"`?((?:(?<![\w./@*-])/)?(?:[\w.@-]+/)*\.?[\w@-][\w.@-]*\.(?:{_EXTS}))`?(?![\w/])")
 _PATH_END = re.compile(rf"\.(?:{_EXTS})$")
 _NOT_PATHS = {"node.js", "next.js", "vue.js", "react.js", "three.js", "d3.js", "chart.js", "express.js", "nuxt.js"}
 _CODE = re.compile(r"`([^`\n]{1,80})`")
@@ -1038,8 +1043,17 @@ class Verdict:
 
 
 def _path_matches(claimed: str, actual: str) -> bool:
+    is_absolute = claimed.startswith("/")
     c = claimed.lower().removeprefix("./").lstrip("/")
     a = actual.lower()
+
+    if is_absolute and a:
+        claimed_parts = c.split("/")
+        actual_parts = a.split("/")
+
+        if claimed_parts[-len(actual_parts) :] == actual_parts:
+            return True
+
     return a == c or a.endswith("/" + c) or (("/" not in c) and a.rsplit("/", 1)[-1] == c)
 
 

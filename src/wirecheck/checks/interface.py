@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import chain
+from pathlib import PurePosixPath
 
-from ..index import ProjectIndex, Ref, _signature_trusted
+from ..index import _NON_SYMBOL_EXTS, ProjectIndex, Ref, _signature_trusted
 from ..model import CallSite, Finding, ImportRef, Module, ParamSpec, Severity, Symbol
+from ..pyparse import _SUPPRESS_RE, _ignored_rules
 from . import CheckContext, bound_spec, did_you_mean, finding, signature_hint
 
 
@@ -21,6 +24,8 @@ class Target:
     mode: str  # "call" | "fields" | "dict" | "none"
     sym: Symbol | None
     fq: str  # identity used to match changed definitions
+    via_instance: bool = False
+    is_method: bool = False
 
 
 def _function_target(idx: ProjectIndex, ref: Ref) -> Target | None:
@@ -47,6 +52,10 @@ def _class_target(idx: ProjectIndex, ref: Ref) -> Target | None:
     return Target(info.name, spec, False, mode, mod.symbols.get(info.name), ref.fq)
 
 
+def _skip_first(kind: str, via_instance: bool) -> bool:
+    return kind == "class" or (kind == "instance" and via_instance)
+
+
 def _method_target(idx: ProjectIndex, class_fq: str, name: str, via_instance: bool) -> Target | None:
     got = idx.method_spec(class_fq, name)
     if got is None:
@@ -54,9 +63,9 @@ def _method_target(idx: ProjectIndex, class_fq: str, name: str, via_instance: bo
     owner, spec, kind, sym = got
     if kind == "property":
         return None
-    skip = kind == "class" or (kind == "instance" and via_instance)
+    skip = _skip_first(kind, via_instance)
     owner_name = owner.rsplit(".", 1)[-1]
-    return Target(f"{owner_name}.{name}", spec, skip, "call", sym, f"{owner}.{name}")
+    return Target(f"{owner_name}.{name}", spec, skip, "call", sym, f"{owner}.{name}", via_instance, True)
 
 
 def resolve_name_call(idx: ProjectIndex, m: Module, callee: str) -> Target | None:
@@ -185,18 +194,31 @@ def _display_spec(target: Target) -> ParamSpec:
     return bound_spec(target.spec, target.skip_first)
 
 
-def _changed_signatures(ctx: CheckContext) -> dict[str, tuple[ParamSpec, Symbol]]:
-    """fq of every callable whose parameters changed -> (old spec, new symbol)."""
-    out: dict[str, tuple[ParamSpec, Symbol]] = {}
+def _method_kind(module: Module, qual: str) -> str:
+    cls_name, sep, name = qual.partition(".")
+    if not sep:
+        return ""
+    info = module.classes.get(cls_name)
+    return info.method_kinds.get(name, "") if info is not None else ""
+
+
+def _changed_signatures(ctx: CheckContext) -> dict[str, tuple[ParamSpec, Symbol, str]]:
+    """fq of every callable whose parameters or method kind changed -> (old spec, new symbol, old kind)."""
+    out: dict[str, tuple[ParamSpec, Symbol, str]] = {}
+    method_kinds = {"instance", "class", "static"}
     for m in ctx.changed_modules():
         base = ctx.base_modules.get(m.path)
         if base is None:
             continue
         for qual, sym in m.symbols.items():
             old = base.symbols.get(qual)
-            if old is None or old.params is None or sym.params is None or old.params == sym.params:
+            if old is None or old.params is None or sym.params is None:
                 continue
-            out[f"{m.name}.{qual}"] = (old.params, sym)
+            old_kind, new_kind = _method_kind(base, qual), _method_kind(m, qual)
+            kind_changed = old_kind in method_kinds and new_kind in method_kinds and old_kind != new_kind
+            if old.params == sym.params and not kind_changed:
+                continue
+            out[f"{m.name}.{qual}"] = (old.params, sym, old_kind)
     return out
 
 
@@ -487,8 +509,10 @@ def broken_callers(ctx: CheckContext) -> Iterator[Finding]:
         for call, target in _call_targets_filtered(ctx, m, wanted):
             if target.fq not in changed or ctx.is_new_line(m, call.line):
                 continue
-            old_spec, new_sym = changed[target.fq]
-            if bind_problem(target, call, old_spec) is not None:
+            old_spec, new_sym, old_kind = changed[target.fq]
+            old_skip = _skip_first(old_kind, target.via_instance) if target.is_method else target.skip_first
+            old_target = replace(target, spec=old_spec, skip_first=old_skip)
+            if bind_problem(old_target, call) is not None:
                 continue
             new_problem = bind_problem(target, call)
             if new_problem is None:
@@ -556,6 +580,7 @@ def _removed_from_module_but_in_all(ctx: CheckContext) -> Iterator[Finding]:
 def dangling_references(ctx: CheckContext) -> Iterator[Finding]:
     """WC203: removed or renamed symbols and modules that other code still uses."""
     yield from _removed_from_module_but_in_all(ctx)
+    yield from _still_started(ctx)
     idx = ctx.index
     gone: dict[str, dict[str, str]] = {}  # module name -> {removed name: new name or ""}
     for path in ctx.changes.changed_files:
@@ -672,6 +697,141 @@ def _dangling_in_module(
             if (use.line, use.name) not in reported:
                 reported.add((use.line, use.name))
                 yield _dangling(m, use.line, m.name, use.name, own[use.name])
+
+
+# Files that start programs. Other settings also name files and modules (coverage, linters), which starts nothing.
+_START_FILE_RE = re.compile(
+    r"(^|/)(Dockerfile|Procfile|Makefile|tox\.ini|\.gitlab-ci\.yml|(docker-)?compose[\w.-]*\.ya?ml)$"
+    r"|^\.github/workflows/[^/]+\.ya?ml$"
+)
+_ENTRY_POINT_FILES = ("pyproject.toml", "setup.cfg")  # only their `module:function` values start something
+_GAP = r"[\"',\s]+"  # between two words of a command, also in the form `["python", "x.py"]`
+_PYTHON = rf"\bpython[\d.]*(?:{_GAP}-[A-Za-z]+)*{_GAP}"
+
+
+@dataclass
+class RemovedFile:
+    """A Python file the change removes, as far as a command can still name it."""
+
+    path: str
+    path_gone: bool  # no file is left at this path, or deeper under another folder
+    module: str  # its module name when that no longer resolves, else ""
+    main_of: str  # the package that `python -m` started through this `__main__.py`, else ""
+    new_path: str
+    new_module: str
+
+
+def _removed_files(ctx: CheckContext) -> list[RemovedFile]:
+    idx = ctx.index
+    new_path_of = {old: new for new, old in ctx.changes.renamed_from.items()}
+    removed = [p for p in sorted(ctx.changes.removed_paths()) if p.endswith(".py")]
+    if not removed:
+        return []
+    # Built once: a change may remove hundreds of files from a large project.
+    tails: set[str] = set()  # every path of a file, and every end of it that starts at a folder
+    for path in (*idx.by_path, *idx.scripts):
+        parts = path.split("/")
+        tails.update("/".join(parts[i:]) for i in range(len(parts)))
+    packages = {name[:i] for name in idx.modules for i, char in enumerate(name) if char == "."}
+
+    def resolves(name: str) -> bool:
+        rel = name.replace(".", "/")
+        return (
+            name in idx.modules
+            or name in packages  # a namespace package
+            or f"{rel}.py" in tails
+            or f"{rel}/__init__.py" in tails
+            or ctx.deps.is_stdlib(name.split(".")[0])
+            or ctx.deps.is_external(name.split(".")[0])
+        )
+
+    out = []
+    for old in removed:
+        new = new_path_of.get(old, "")
+        base = ctx.base_modules.get(new or old)
+        if base is None:
+            continue
+        name = base.name if base.importable else ""
+        package = name.removesuffix(".__main__") if name.endswith(".__main__") else ""
+        new_mod = idx.module_at(new) if new else None
+        out.append(
+            RemovedFile(
+                path=old,
+                path_gone=not idx.has_file(old) and old not in tails,
+                module="" if package or not name or resolves(name) else name,
+                main_of=package if package and not resolves(name) else "",
+                new_path=new,
+                new_module=new_mod.name if new_mod is not None and new_mod.importable else "",
+            )
+        )
+    return out
+
+
+def _started(idx: ProjectIndex, code: str, gone: RemovedFile, config: str) -> tuple[str, str] | None:
+    """(what `code` starts, its new name or "") when that is the removed file."""
+    entry_points = PurePosixPath(config).name in _ENTRY_POINT_FILES
+    if (name := gone.module) and name in code:
+        escaped = re.escape(name)
+        if entry_points:
+            if re.search(rf"=\s*[\"']?{escaped}:[A-Za-z_]", code):
+                return name, gone.new_module
+        else:
+            if re.search(rf"{_PYTHON}-m{_GAP}{escaped}(?![\w.-])", code):
+                return name, gone.new_module
+            # A dotted name is unmistakable: `gunicorn app.web:app`, `celery -A app.worker`.
+            for found in re.finditer(rf"(?<![\w./-]){escaped}(?![\w-])", code) if "." in name else ():
+                after = re.match(r"\.(\w+)", code[found.end() :])
+                if not after or not (after[1] in _NON_SYMBOL_EXTS or f"{name}.{after[1]}" in idx.modules):
+                    return name, gone.new_module
+    if entry_points:
+        return None
+    if gone.main_of and re.search(rf"{_PYTHON}-m{_GAP}{re.escape(gone.main_of)}(?![\w.-])", code):
+        return gone.main_of, ""
+    if not gone.path_gone or gone.path not in code:
+        return None
+    path = re.escape(gone.path)
+    launched = rf"(?:{_PYTHON}|\b(?:uv|poetry){_GAP}run{_GAP})(?:\./)?{path}(?![\w./-])"
+    if not (re.search(launched, code) or re.search(rf"(?<![\w./-])\./{path}(?![\w./-])", code)):
+        return None
+    # A command may run next to its config file, where a file of this path still exists.
+    if idx.has_file((PurePosixPath(config).parent / gone.path).as_posix()):
+        return None
+    return gone.path, gone.new_path
+
+
+def _config_lines(idx: ProjectIndex, rel: str) -> list[str]:
+    try:
+        if idx.staged_tree is not None:
+            return idx.staged_tree.read([rel], idx.config.max_file_bytes).get(rel, "").splitlines()
+        if (idx.root / rel).stat().st_size > idx.config.max_file_bytes:
+            return []
+        return (idx.root / rel).read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+
+
+def _still_started(ctx: CheckContext) -> Iterator[Finding]:
+    """A Dockerfile, workflow or entry point that still starts a removed file or module."""
+    removed = _removed_files(ctx)
+    if not removed:
+        return
+    for rel in ctx.index.text_files:
+        if not (PurePosixPath(rel).name in _ENTRY_POINT_FILES or _START_FILE_RE.search(rel)):
+            continue
+        for number, line in enumerate(_config_lines(ctx.index, rel), 1):
+            ignore = _SUPPRESS_RE.search(line)
+            if ignore and {"*", "WC203"} & set(_ignored_rules(ignore[1])):
+                continue
+            code = re.sub(r"(^\s*;|(^|\s)#).*", "", line)
+            started = [(gone, *found) for gone in removed if (found := _started(ctx.index, code, gone, rel))]
+            for gone, name, new in started:
+                if any(other.startswith(name + ".") for _, other, _ in started):
+                    continue  # the line starts `a.b.c`: not also a finding for the package `a.b`
+                what = f"renames to `{new}`" if new else f"deletes ({gone.path})"
+                hint = f"Change `{name}` to `{new}` here." if new else "Remove this command, or keep the file."
+                yield finding(
+                    "WC203", Severity.ERROR, rel, number, f"still starts `{name}`, which this change {what}", hint, name
+                )
 
 
 def _dangling(m: Module, line: int, module: str, name: str, new_name: str) -> Finding:

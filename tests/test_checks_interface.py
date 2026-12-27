@@ -404,6 +404,38 @@ def test_wc202_method_signature_change(repo):
     assert f.path == "app/api.py" and "strict" in f.message
 
 
+def test_wc202_classmethod_becomes_instance_method(tmp_path):
+    before = "class Cart:\n    @classmethod\n    def create(cls, n):\n        return n\n"
+    after = "class Cart:\n    def create(self, n):\n        return n\n"
+    caller = "from models import Cart\n\nCart.create(2)\n"
+    repo = Repo(tmp_path).write({"models.py": before, "use.py": caller}).commit()
+    repo.write({"models.py": after})
+    (f,) = findings_for(repo.check(), "WC202")
+    assert (f.path, f.line, f.symbol) == ("use.py", 3, "models.Cart.create")
+    assert "no longer fits" in f.message
+    assert "Cart.create(self, n)" in f.hint and "models.py:2" in f.hint
+
+
+def test_wc202_classmethod_to_instance_keeps_instance_calls(tmp_path):
+    before = "class Cart:\n    @classmethod\n    def create(cls, n):\n        return n\n"
+    after = "class Cart:\n    def create(self, n):\n        return n\n"
+    caller = "from models import Cart\n\ndef build(cart: Cart):\n    return cart.create(2)\n"
+    repo = Repo(tmp_path).write({"models.py": before, "use.py": caller}).commit()
+    repo.write({"models.py": after})
+    assert not findings_for(repo.check(), "WC202")
+
+
+def test_wc202_classmethod_kind_change_detected_without_parameter_rename(tmp_path):
+    before = "class Cart:\n    @classmethod\n    def create(cls, n):\n        return n\n"
+    after = "class Cart:\n    def create(cls, n):\n        return n\n"
+    caller = "from models import Cart\n\nCart.create(2)\n"
+    repo = Repo(tmp_path).write({"models.py": before, "use.py": caller}).commit()
+    repo.write({"models.py": after})
+    (f,) = findings_for(repo.check(), "WC202")
+    assert f.path == "use.py" and "no longer fits" in f.message
+    assert "Cart.create(cls, n)" in f.hint
+
+
 # A property can be accessed as a value, but a converted method must not still be called.
 @pytest.mark.parametrize("new_call", [False, True])
 def test_wc202_method_converted_to_property(tmp_path, new_call):
@@ -907,3 +939,92 @@ def test_wc201_correct_replace_calls_are_silent(repo, body):
     )
     repo.write(_append("app/api.py", classes + body))
     assert not findings_for(repo.check(), "WC201")
+
+
+def _started_project(repo, config: str, text: str) -> None:
+    files = {"app/worker.py": "def main():\n    pass\n", "scripts/release.py": "print(1)\n", config: text}
+    repo.write(files).commit("programs")
+    repo.delete("app/worker.py", "scripts/release.py")
+
+
+@pytest.mark.parametrize(
+    "config, text, started",
+    [
+        ("Dockerfile", 'CMD ["python", "-m", "app.worker"]\n', "app.worker"),
+        ("Dockerfile", "RUN python3.12 -u ./scripts/release.py --now\n", "scripts/release.py"),
+        ("Dockerfile", 'ENTRYPOINT ["./scripts/release.py"]\n', "scripts/release.py"),
+        (".github/workflows/release.yml", "      - run: python scripts/release.py\n", "scripts/release.py"),
+        (".github/workflows/release.yml", "      - run: uv run scripts/release.py\n", "scripts/release.py"),
+        ("Procfile", "worker: celery -A app.worker worker\n", "app.worker"),
+        ("docker-compose.yml", "    command: gunicorn app.worker:main\n", "app.worker"),
+        ("pyproject.toml", '[project.scripts]\nrun = "app.worker:main"\n', "app.worker"),
+    ],
+)
+def test_wc203_config_still_starts_a_deleted_file(repo, config, text, started):
+    _started_project(repo, config, text)
+    (f,) = findings_for(repo.check(), "WC203")
+    assert (f.path, f.symbol) == (config, started) and f.severity == "error"
+    assert f.line == len(text.splitlines())
+
+
+@pytest.mark.parametrize(
+    "config, text",
+    [
+        ("Dockerfile", "# CMD python -m app.worker\nRUN echo ok  # python scripts/release.py\n"),
+        ("Dockerfile", "CMD python -m app.worker  # wirecheck: ignore[WC203]\n"),
+        (".github/workflows/ci.yml", "on:\n  push:\n    paths:\n      - scripts/release.py\n"),
+        (".github/workflows/ci.yml", "      - run: python -m pytest scripts/release.py\n"),
+        (".github/workflows/ci.yml", "      - run: python tools/scripts/release.py\n"),
+        ("Makefile", "worker:\n\techo app.workers app.worker.log release.py\n"),
+        ("pyproject.toml", '[tool.coverage.run]\nomit = ["app.worker", "scripts/release.py"]\n'),
+        ("data.json", '{"run": "python -m app.worker"}\n'),
+    ],
+)
+def test_wc203_config_that_starts_nothing_removed_is_silent(repo, config, text):
+    _started_project(repo, config, text)
+    assert not findings_for(repo.check(), "WC203")
+
+
+def test_wc203_config_updated_with_the_change(repo):
+    _started_project(repo, "Dockerfile", "CMD python -m app.worker\n")
+    repo.write({"Dockerfile": "CMD python -m app.api\n"})
+    assert not findings_for(repo.check(), "WC203")
+
+
+def test_wc203_config_names_the_new_place_of_a_renamed_file(repo):
+    repo.write({"scripts/release.py": "print(1)\n", "Dockerfile": "RUN python scripts/release.py\n"}).commit("p")
+    repo.git("mv", "scripts/release.py", "scripts/publish.py")
+    (f,) = findings_for(repo.check(), "WC203")
+    assert "renames" in f.message and "scripts/publish.py" in f.hint
+    (f,) = findings_for(repo.check(staged=True), "WC203")
+    assert f.path == "Dockerfile"
+
+
+def test_wc203_module_that_became_a_package_still_runs_by_name(repo):
+    docker = "CMD python -m app.worker\nRUN python app/worker.py\n"
+    repo.write({"app/worker.py": "X = 1\n", "Dockerfile": docker}).commit("p")
+    repo.delete("app/worker.py")
+    repo.write({"app/worker/__init__.py": "X = 1\n"})
+    assert [(f.line, f.symbol) for f in findings_for(repo.check(), "WC203")] == [(2, "app/worker.py")]
+
+
+def test_wc203_a_deleted_package_is_reported_once_for_each_line(repo):
+    files = {"tool/__init__.py": "", "tool/jobs/__init__.py": "", "tool/jobs/nightly.py": "X = 1\n"}
+    repo.write({**files, "Dockerfile": "CMD python -m tool.jobs.nightly\n"}).commit("p")
+    repo.delete(*files)
+    assert [f.symbol for f in findings_for(repo.check(), "WC203")] == ["tool.jobs.nightly"]
+
+
+def test_wc203_deleted_main_of_a_package(repo):
+    files = {"tool/__init__.py": "", "tool/__main__.py": "print(1)\n", "Dockerfile": "CMD python -m tool\n"}
+    repo.write(files).commit("p")
+    repo.delete("tool/__main__.py")
+    (f,) = findings_for(repo.check(), "WC203")
+    assert f.symbol == "tool"
+
+
+def test_wc203_script_that_also_exists_next_to_the_dockerfile(repo):
+    files = {"run.py": "print(1)\n", "service/run.py": "print(2)\n", "service/Dockerfile": "CMD python run.py\n"}
+    repo.write(files).commit("p")
+    repo.delete("run.py")
+    assert not findings_for(repo.check(), "WC203")

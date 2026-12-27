@@ -239,6 +239,27 @@ def test_wc302_silent_when_named_as_slash_handler_in_yaml_or_json(repo, config_p
     assert not findings_for(res, "WC301")
 
 
+@pytest.mark.parametrize(
+    "config_path, config_body",
+    [
+        ("deploy/app-worker.service", "[Service]\nExecStart=/usr/bin/python -m app.worker\n"),
+        ("deploy/app-worker.timer", "[Timer]\nUnit=app-worker.service\nExecStart=/usr/bin/python -m app.worker\n"),
+        ("crontab", "*/5 * * * * /usr/bin/python -m app.worker\n"),
+    ],
+)
+def test_wc302_silent_when_a_unit_or_crontab_starts_the_module(repo, config_path, config_body):
+    repo.write(
+        {
+            config_path: config_body,
+            "app/worker.py": "def run():\n    return 1\n",
+            "app/orphan.py": "def lost():\n    return 2\n",
+        }
+    )
+    reported = {f.path for f in findings_for(repo.check(), "WC302")}
+    assert "app/worker.py" not in reported
+    assert "app/orphan.py" in reported
+
+
 def test_wc302_still_reports_when_yaml_only_has_docs_path_or_url(repo):
     from wirecheck.config import load_config
     from wirecheck.index import build_index

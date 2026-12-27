@@ -40,9 +40,20 @@ from .model import (
 )
 from .pyparse import parse_module
 
-_CONFIG_SUFFIXES = {".toml", ".cfg", ".ini", ".yaml", ".yml", ".json", ".conf", ".ipynb"}  # notebooks import code too
+_CONFIG_SUFFIXES = {
+    ".toml",
+    ".cfg",
+    ".ini",
+    ".yaml",
+    ".yml",
+    ".json",
+    ".conf",
+    ".ipynb",
+    ".service",
+    ".timer",
+}  # notebooks import code too; units and timers start a module
 _HANDLER_CONFIG_SUFFIXES = {".yaml", ".yml", ".json"}
-_CONFIG_NAMES = {"setup.cfg", "Procfile", "Dockerfile", "Makefile", "tox.ini"}
+_CONFIG_NAMES = {"setup.cfg", "Procfile", "Dockerfile", "Makefile", "tox.ini", "crontab"}
 # Matches start only at a word boundary and never backtrack, so long tokens (base64 in
 # recorded test fixtures, minified JSON) cost linear time instead of quadratic.
 _CONFIG_IDENT_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z_][A-Za-z0-9_]*+(?:[.:][A-Za-z_][A-Za-z0-9_]*+)+")
