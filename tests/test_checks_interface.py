@@ -755,6 +755,145 @@ def test_wc202_swapped_parameters_multiline_call(tmp_path, fixed):
     assert len(findings_for(repo.check(), "WC202")) == (0 if '"b",\n    "a"' in fixed else 1)
 
 
+# A function becomes async: old calls get a coroutine instead of the result.
+SYNC = "def load(n=0):\n    return [1]\n"
+ASYNC = f"async {SYNC}"
+
+
+def _async_change(tmp_path, before, after, body, head="import asyncio\nfrom models import load\n"):
+    repo = Repo(tmp_path).write({"models.py": before, "use.py": f"{head}\n{body}\n"}).commit()
+    repo.write({"models.py": after})
+    return findings_for(repo.check(), "WC202")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "load()",
+        "load(*[1])",
+        "len(load())",
+        "load()[0]",
+        "load().append(2)",
+        "load() + [2]",
+        "[1] == load()",
+        "print(*load())",
+        "print(f'{load()}')",
+        "a, b = load()",
+        "for x in load(): ...",
+        "[x for x in load()]",
+        "if load() and a: ...",
+        "while not load(): ...",
+        "assert load()",
+        "with load(): ...",
+        "def f(): x = load(); return x[0]",
+        "def f(): x: list = load(); return len(x)",
+        "def f(): x = load()",
+        "async def f(): load()",
+    ],
+)
+def test_wc202_call_of_a_function_that_became_async(tmp_path, body):
+    (f,) = _async_change(tmp_path, SYNC, ASYNC, body)
+    assert (f.path, f.line, f.severity) == ("use.py", 4, "error")
+    assert "`load` is now async (models.py:1)" in f.message and "await load(...)" in f.hint
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "asyncio.run(load())",
+        "tasks = [load(), load()]",
+        "x = load()",  # another file may await it
+        "def f(): return load()",
+        "def f(): return lambda: load()",
+        "def f(): yield load()",
+        "def f(box): box.x = load()",
+        "async def f(): await load()",
+        "async def f(): await asyncio.gather(load(), load())",
+        "async def f(): x = load(); await x",
+        "async def f(): x = load(); await asyncio.wait([x])",
+        "async def f(): x = load(); x = await x if asyncio.iscoroutine(x) else x; return x[0]",
+        "def f():\n    x = load()\n    async def g(): await x\n    return g",
+        "def f(): load().close()",
+        "def f(load): load()[0]",
+        "def len(x): ...\nlen(load())",
+        "import pytest\nwith pytest.raises(TypeError):\n    load()[0]",
+        "load()  # wirecheck: ignore[WC202]",
+    ],
+)
+def test_wc202_silent_when_the_coroutine_may_be_awaited(tmp_path, body):
+    assert not _async_change(tmp_path, SYNC, ASYNC, body)
+
+
+@pytest.mark.parametrize("head", ["from models import load as fetch\n", "import models\nfetch = 1\n"])
+def test_wc202_became_async_through_other_names(tmp_path, head):
+    call = "fetch()[0]" if " as " in head else "models.load()[0]"
+    assert len(_async_change(tmp_path, SYNC, ASYNC, call, head)) == 1
+
+
+def test_wc202_became_async_reports_only_old_calls(repo):
+    old = {"app/store.py": SYNC, "app/a.py": "from app.store import load\n\nload()[0]\n"}
+    repo.write(old).commit("store")
+    repo.write({"app/store.py": ASYNC, "app/b.py": "from app.store import load\n\nload()[0]\n"})
+    for _ in range(2):  # the second run reads the parse cache
+        assert [f.path for f in findings_for(repo.check(use_cache=True), "WC202")] == ["app/a.py"]
+
+
+@pytest.mark.parametrize(
+    "before, after",
+    [
+        (ASYNC, ASYNC.replace("[1]", "[2]")),
+        (SYNC, f"@wrapped\n{ASYNC}"),  # the decorator may run it
+        ("def load():\n    yield 1\n", "async def load():\n    yield 1\n"),
+    ],
+)
+def test_wc202_silent_when_the_call_does_not_become_a_coroutine(tmp_path, before, after):
+    assert not _async_change(tmp_path, before, after, "load()")
+
+
+@pytest.mark.parametrize(
+    "body, count",
+    [
+        ("cart = Cart()\ncart.total() + 1", 1),
+        ("def f(cart: Cart): return cart.total() + 1", 1),
+        ("class Own(Cart):\n    def show(self): return self.total() + 1", 1),
+        # An object of a subclass may have a `total` that is not async, and so may an object that is given one.
+        ("class Own(Cart):\n    def total(self): return 1\ndef f(cart: Cart): return cart.total() + 1", 0),
+        ("class Own(Cart):\n    async def total(self): return 1\ndef f(cart: Cart): return cart.total() + 1", 1),
+        ("def f(cart: Cart): return cart.total() + 1\ndef g(cart): cart.total = int", 0),
+        ("def f(cart): return cart.total() + 1", 0),
+    ],
+)
+def test_wc202_method_became_async(tmp_path, body, count):
+    before = "class Cart:\n    def total(self):\n        return 1\n"
+    after = before.replace("def total", "async def total")
+    found = _async_change(tmp_path, before, after, body, "from models import Cart\n")
+    assert len(found) == count and all("`Cart.total` is now async" in f.message for f in found)
+
+
+@pytest.mark.parametrize(
+    "after, count",
+    [
+        (SYNC, 1),
+        ("def load():\n    print()\n", 1),
+        ("def load():\n    yield 1\n", 1),
+        ("def load() -> dict[str, int]:\n    return build()\n", 1),
+        ("def load():\n    rows = []\n    rows.append(1)\n    return rows\n", 1),
+        # These may still return something to await.
+        ("def load():\n    return build()\n", 0),
+        ("def load() -> 'Awaitable[int]':\n    return build()\n", 0),
+        ("def load():\n    rows = []\n    rows = build()\n    return rows\n", 0),
+        ("def load(rows=None):\n    rows = [] if rows else None\n    return rows\n", 0),
+        ("def load():\n    ...\n", 0),
+        ("def load():\n    print()\n    raise NotImplementedError\n", 0),
+        (f"@wrapped\n{SYNC}", 0),
+    ],
+)
+def test_wc202_await_of_a_function_that_is_no_longer_async(tmp_path, after, count):
+    found = _async_change(tmp_path, ASYNC, after, "async def f(): await load()")
+    assert len(found) == count
+    assert all("`load` is no longer async (models.py:1)" in f.message and "Remove the `await`" in f.hint for f in found)
+
+
 # WC203 ------------------------------------------------------------------------------
 def test_wc203_renamed_function_still_imported(repo):
     changed = dedent(BASE["app/users.py"]).replace("def create_user(", "def make_user(")

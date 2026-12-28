@@ -67,7 +67,7 @@ _NON_SYMBOL_EXTS = {
     "js", "json", "lock", "log", "md", "pdf", "png", "py", "pyc", "rst", "sh", "sql", "svg",
     "tar", "toml", "ts", "txt", "wasm", "xml", "yaml", "yml", "zip",
 }  # fmt: skip
-_CACHE_SCHEMA = 43
+_CACHE_SCHEMA = 44
 _MODULE_DUNDERS = {
     "__file__",
     "__name__",
@@ -1016,7 +1016,7 @@ def _plain(value):
         return [value.name, value.line]
     if isinstance(value, CallSite):
         row = [value.line, value.nargs, list(value.kwnames), value.star, value.kwstar, value.expects_error]
-        return [*row, value.end_line]
+        return [*row, value.end_line, value.result_use]
     if isinstance(value, NameCall):
         return [value.callee, _plain(value.call), value.arg_type]
     if isinstance(value, MemberAccess):

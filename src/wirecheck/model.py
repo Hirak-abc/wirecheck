@@ -93,6 +93,8 @@ class Symbol:
     test_patched_calls: list[str] = field(default_factory=list)  # monkeypatched targets asserted directly
     test_unchecked: str = ""  # "no-assert" | "bare-compare" when a test checks nothing
     property_value: str = ""  # definite literal or simple return annotation for a property getter
+    # What a call gives: "coroutine", "async generator", "value" (certainly nothing to await) or "" (unknown).
+    call_result: str = ""
 
     @property
     def is_dunder(self) -> bool:
@@ -137,6 +139,9 @@ class CallSite:
     kwstar: bool = False  # **kwargs at the call
     expects_error: bool = False  # inside `with pytest.raises(TypeError)` and friends: a bad call on purpose
     end_line: int = 0  # last line of a call written over several lines
+    # What happens to the result: "await", "value" (dropped, or used in a way that fails or means something
+    # else for a coroutine), or "" when it may still be awaited: passed on, returned, stored, ...
+    result_use: str = ""
 
     @property
     def checkable(self) -> bool:

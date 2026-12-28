@@ -492,10 +492,89 @@ def _swap_finding(m: Module, call: CallSite, target: Target, moved: list[tuple[s
     )
 
 
+def _async_changes(ctx: CheckContext) -> dict[str, Symbol]:
+    """fq of every callable that became async, or stopped being async -> its new symbol."""
+    out: dict[str, Symbol] = {}
+    for m in ctx.changed_modules():
+        base = ctx.base_modules.get(m.path)
+        if base is None or base.parse_error:
+            continue
+        for qual, sym in m.symbols.items():
+            old = base.symbols.get(qual)
+            if old is None or old.params is None or sym.params is None:
+                continue
+            became_async = sym.call_result == "coroutine" and old.call_result in ("value", "")
+            no_longer = sym.call_result == "value" and old.call_result == "coroutine" and _signature_trusted(old)
+            if became_async or no_longer:
+                out[f"{m.name}.{qual}"] = sym
+    return out
+
+
+def _may_dispatch_elsewhere(idx: ProjectIndex, cls: str, name: str, call_result: str) -> bool:
+    """An object of class `cls` may have another `name`: one that a subclass defines or that is set from outside."""
+    if name in idx.foreign_attr_stores:
+        return True
+    for child in idx.descendants(cls):
+        mod, info = idx.class_info(child)  # type: ignore[misc]
+        if name in info.own_members():
+            sym = mod.symbols.get(f"{info.name}.{name}")
+            if sym is None or sym.call_result != call_result:
+                return True
+    return False
+
+
+def _calls_of(ctx: CheckContext, m: Module, names: set[str]) -> Iterator[tuple[CallSite, Target, str]]:
+    """(call, target, class of the receiver or "") for every call of these names, whatever its arguments."""
+    idx = ctx.index
+    aliases = {imp.alias for imp in m.imports if imp.name in names}  # `from app.store import load as fetch`
+    for nc in m.name_calls:
+        known = nc.callee in aliases or nc.callee.rsplit(".", 1)[-1] in names
+        if known and (target := resolve_name_call(idx, m, nc.callee)):
+            yield nc.call, target, ""
+    for acc in m.member_accesses:
+        if acc.call is None or acc.attr not in names:
+            continue
+        cls = idx.resolve_type(m, acc.type_expr)
+        if cls is not None and (target := _method_target(idx, cls, acc.attr, via_instance=True)):
+            yield acc.call, target, cls
+
+
+def _async_callers(ctx: CheckContext) -> Iterator[Finding]:
+    """Old calls that do not await a function that became async, or await one that no longer is."""
+    changed = _async_changes(ctx)
+    if not changed:
+        return
+    wanted = {fq.rsplit(".", 1)[-1] for fq in changed}
+    for m in ctx.index.every_module():
+        if m.parse_error:
+            continue
+        for call, target, cls in _calls_of(ctx, m, wanted):
+            sym = changed.get(target.fq)
+            if sym is None or call.expects_error or ctx.is_new_line(m, call.line):
+                continue
+            wrong_use = "value" if sym.call_result == "coroutine" else "await"
+            if call.result_use != wrong_use:
+                continue
+            if cls and _may_dispatch_elsewhere(ctx.index, cls, sym.name, sym.call_result):
+                continue
+            where = f"({sym.path}:{sym.line})"
+            if wrong_use == "value":
+                message = f"`{target.label}` is now async {where}, but this call does not await it"
+                hint = (
+                    f"Write `await {target.label}(...)`; outside an async function, `asyncio.run({target.label}(...))`. "
+                    "Or keep it a plain function."
+                )
+            else:
+                message = f"`{target.label}` is no longer async {where}, but this call still awaits it"
+                hint = "Remove the `await`, or keep it an `async def`."
+            yield finding("WC202", Severity.ERROR, m, call.line, message, hint, target.fq)
+
+
 def broken_callers(ctx: CheckContext) -> Iterator[Finding]:
-    """WC202: callers broken by a change of signature or a property/method conversion."""
+    """WC202: callers broken by a change of signature, to or from async, or a property/method conversion."""
     yield from _property_calls(ctx)
     yield from _former_property_reads(ctx)
+    yield from _async_callers(ctx)
     changed = _changed_signatures(ctx)
     if not changed:
         return

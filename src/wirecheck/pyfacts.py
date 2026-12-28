@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import ast
 import re
+from collections import Counter
+from collections.abc import Container
 
 from .model import CallSite, ClassInfo, ImportRef, ParamSpec
 
@@ -272,6 +274,166 @@ def call_site(node: ast.Call) -> CallSite:
         kwstar=any(k.arg is None for k in node.keywords),
         end_line=node.end_lineno or node.lineno,
     )
+
+
+# Builtins that fail with a TypeError when their first argument is a coroutine.
+_FAIL_ON_COROUTINE = {"all", "any", "dict", "enumerate", "float", "frozenset", "int", "iter", "len", "list", "next"}
+_FAIL_ON_COROUTINE |= {"reversed", "round", "set", "sorted", "sum", "tuple"}
+# What a coroutine object does have, so `load().close()` does not fail.
+_COROUTINE_MEMBERS = {"close", "send", "throw"}
+
+
+def _used_as_value(node: ast.AST) -> list[ast.expr]:
+    """The direct parts of `node` that it uses in a way that is wrong for a coroutine."""
+    match node:
+        case ast.Expr(value=value) | ast.Starred(value=value) | ast.Subscript(value=value):
+            return [value]
+        case ast.FormattedValue(value=value) | ast.AugAssign(value=value):
+            return [value]
+        case ast.Attribute(value=value, attr=attr):
+            return [] if attr in _COROUTINE_MEMBERS or attr.startswith(("cr_", "__")) else [value]
+        case ast.BinOp(left=left, right=right):
+            return [left, right]
+        case ast.Compare(left=left, comparators=others):
+            return [left, *others]
+        case (
+            ast.UnaryOp(operand=value) | ast.For(iter=value) | ast.AsyncFor(iter=value) | ast.comprehension(iter=value)
+        ):
+            return _truth_parts(value)
+        case ast.If(test=value) | ast.While(test=value) | ast.IfExp(test=value) | ast.Assert(test=value):
+            return _truth_parts(value)
+        case ast.With(items=items) | ast.AsyncWith(items=items):
+            return [i.context_expr for i in items]
+        case ast.Match(subject=value):
+            return [value]
+        case ast.Raise(exc=value) if value is not None:
+            return [value]
+        case ast.Assign(targets=targets, value=value) if any(isinstance(t, (ast.Tuple, ast.List)) for t in targets):
+            return [value]
+        case ast.Call(func=func, keywords=keywords):
+            return [func, *(k.value for k in keywords if k.arg is None)]
+    return []
+
+
+# Only for speed: most nodes of a file are none of these.
+_USES_VALUES = (ast.Expr, ast.Starred, ast.Subscript, ast.FormattedValue, ast.AugAssign, ast.Attribute, ast.BinOp)
+_USES_VALUES += (ast.Compare, ast.UnaryOp, ast.For, ast.AsyncFor, ast.comprehension, ast.If, ast.While, ast.IfExp)
+_USES_VALUES += (ast.Assert, ast.With, ast.AsyncWith, ast.Match, ast.Raise, ast.Assign, ast.Call)
+_TELLS_USE = (ast.Name, ast.Call, ast.Await, ast.Assign, ast.AnnAssign, ast.Global, ast.Nonlocal, ast.arg, ast.alias)
+_TELLS_USE += (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+_LEAVES = (ast.expr_context, ast.Constant, ast.operator, ast.cmpop, ast.unaryop, ast.boolop, ast.Pass)
+
+
+def _truth_parts(node: ast.expr) -> list[ast.expr]:
+    """`a and b` as a condition tests `a` and `b`."""
+    return [p for v in node.values for p in _truth_parts(v)] if isinstance(node, ast.BoolOp) else [node]
+
+
+def result_uses(tree: ast.Module) -> dict[int, str]:
+    """`id(call)` -> `CallSite.result_use` for every call whose result is awaited or used as a plain value."""
+    uses: dict[int, str] = {}
+    builtin_args: list[tuple[str, int]] = []
+    names: dict[tuple[int, str], list[ast.Name]] = {}  # (function, name) -> where the function reads or binds it
+    shared: set[tuple[int, str]] = set()  # names that a nested or an outer function may use as well
+    stored: list[tuple[int, str, int]] = []  # `x = load()` in a function: (function, "x", id of the call)
+    rebound: set[str] = set()  # builtins to which the file gives another meaning
+    todo: list[tuple[ast.AST, tuple[int, ...]]] = [(tree, ())]
+    while todo:
+        node, functions = todo.pop()
+        if isinstance(node, _USES_VALUES):
+            for part in _used_as_value(node):
+                uses[id(part)] = "value"
+        match node if isinstance(node, _TELLS_USE) else None:
+            case ast.Await(value=value):
+                uses[id(value)] = "await"
+            case ast.Name(id=name, ctx=ctx):
+                if functions:
+                    names.setdefault((functions[-1], name), []).append(node)
+                    shared.update((outer, name) for outer in functions[:-1])
+                if name in _FAIL_ON_COROUTINE and not isinstance(ctx, ast.Load):
+                    rebound.add(name)
+            case ast.Call(func=ast.Name(id=name), args=[first, *_]) if name in _FAIL_ON_COROUTINE:
+                builtin_args.append((name, id(first)))
+            case ast.Assign(targets=[ast.Name(id=name)], value=ast.Call() as call) if functions:
+                stored.append((functions[-1], name, id(call)))
+            case ast.AnnAssign(target=ast.Name(id=name), value=ast.Call() as call) if functions:
+                stored.append((functions[-1], name, id(call)))
+            case ast.Global(names=declared) | ast.Nonlocal(names=declared) if functions:
+                shared.update((functions[-1], name) for name in declared)
+            case ast.arg(arg=name):
+                rebound.add(name)
+            case ast.alias(name=name, asname=asname):
+                rebound.add(asname or name)
+            case ast.ClassDef(name=name):
+                rebound.add(name)
+            case ast.FunctionDef(name=name) | ast.AsyncFunctionDef(name=name):
+                rebound.add(name)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            functions = (*functions, id(node))
+        todo += [(c, functions) for c in ast.iter_child_nodes(node) if not isinstance(c, _LEAVES)]
+    uses.update((arg, "value") for name, arg in builtin_args if name not in rebound)
+    for function, name, call in stored:
+        found = names[(function, name)]
+        reads = [n for n in found if isinstance(n.ctx, ast.Load)]
+        # Bound once, and every read is wrong for a coroutine. `await x` or `gather(x)` may come later.
+        once = (function, name) not in shared and len(found) == len(reads) + 1
+        if once and all(uses.get(id(n)) == "value" for n in reads):
+            uses[call] = "value"
+    return uses
+
+
+_PLAIN_TYPES = {"int", "float", "bool", "str", "bytes", "complex", "list", "tuple", "dict", "set", "frozenset", "None"}
+
+
+def _never_awaitable(node: ast.expr | None, plain_names: Container[str] = ()) -> bool:
+    match node:
+        case ast.Name(id=name):
+            return name in plain_names
+        case None | ast.Constant() | ast.JoinedStr() | ast.List() | ast.Tuple() | ast.Dict() | ast.Set():
+            return True
+        case ast.ListComp() | ast.DictComp() | ast.SetComp() | ast.GeneratorExp() | ast.UnaryOp(op=ast.Not()):
+            return True
+        case ast.BoolOp(values=values):
+            return all(_never_awaitable(v, plain_names) for v in values)
+        case ast.IfExp(body=body, orelse=orelse):
+            return _never_awaitable(body, plain_names) and _never_awaitable(orelse, plain_names)
+    return False
+
+
+def call_result(node: FunctionNode) -> str:
+    """`Symbol.call_result` for an undecorated function, or one whose decorators keep its result."""
+    returns: list[ast.Return] = []
+    values: dict[str, list[ast.expr]] = {}  # `x = [1]` -> what the name is given
+    bound: Counter[str] = Counter()  # how often a name is bound in any way
+    generator = False
+    todo: list[ast.AST] = [*node.body]
+    while todo:
+        sub = todo.pop()
+        if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        generator = generator or isinstance(sub, (ast.Yield, ast.YieldFrom))
+        if isinstance(sub, ast.Return):
+            returns.append(sub)
+        elif isinstance(sub, ast.Assign) and len(sub.targets) == 1 and isinstance(sub.targets[0], ast.Name):
+            values.setdefault(sub.targets[0].id, []).append(sub.value)
+        elif isinstance(sub, ast.Name) and not isinstance(sub.ctx, ast.Load):
+            bound[sub.id] += 1
+        elif isinstance(sub, (ast.Global, ast.Nonlocal)):
+            bound.update(sub.names)
+        todo += ast.iter_child_nodes(sub)
+    if isinstance(node, ast.AsyncFunctionDef):
+        return "async generator" if generator else "coroutine"
+    if generator:
+        return "value"
+    if node.returns is not None:
+        declared = node.returns.value if isinstance(node.returns, ast.Subscript) else node.returns
+        name = str(declared.value) if isinstance(declared, ast.Constant) else dotted(declared)
+        return "value" if name in _PLAIN_TYPES else ""
+    if stub_kind(node) or isinstance(node.body[-1], ast.Raise):
+        return ""  # a placeholder, or a method that subclasses write
+    bound.update(a.arg for a in ast.walk(node.args) if isinstance(a, ast.arg))
+    plain_names = {n for n, given in values.items() if bound[n] == len(given) and all(map(_never_awaitable, given))}
+    return "value" if all(_never_awaitable(r.value, plain_names) for r in returns) else ""
 
 
 def _strip_docstring(body: list[ast.stmt]) -> list[ast.stmt]:

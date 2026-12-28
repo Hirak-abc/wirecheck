@@ -163,7 +163,8 @@ RULE_DOCS = {
     "keyword, too many positional arguments, or a missing required argument. "
     "Example: `create_user(email, role='admin')` when the signature is `create_user(email, name=None)`.",
     "WC202": "The change edits a signature and an existing call site elsewhere no longer fits it. "
-    "Example: adding a required `tenant` parameter to `charge()` while billing.py still calls `charge(amount)`.",
+    "Example: adding a required `tenant` parameter to `charge()` while billing.py still calls `charge(amount)`. "
+    "Also a function that becomes async while an old call does not await it, and the other way round.",
     "WC203": "The change removes or renames a symbol or module that other code still imports or calls, or a name "
     "that the `__all__` of its module still lists. "
     "Example: renaming `get_user` to `fetch_user` while api.py still imports `get_user`.",

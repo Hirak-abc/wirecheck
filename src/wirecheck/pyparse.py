@@ -293,6 +293,7 @@ class _Collector(ast.NodeVisitor):
         self.scoped_loads: list[tuple[NameUse, _Scope]] = []
         self.attr_scopes: list[_Scope] = []  # where each of `mod.attr_refs` stands
         self.call_scopes: list[_Scope] = []  # where each of `mod.name_calls` stands
+        self.result_uses: dict[int, str] = {}  # id(call) -> `CallSite.result_use`
         self.bound_lines: dict[str, int] = {}  # name -> line of its first binding
         self.annotation_depth = 0
         self.name_error_depth = 0  # inside `try: ... except NameError` and friends
@@ -388,6 +389,7 @@ class _Collector(ast.NodeVisitor):
                 params=pyfacts.param_spec(node.args),
                 stub=pyfacts.stub_kind(node),
                 property_value=pyfacts.property_value(node) if self.class_stack else "",
+                call_result=pyfacts.call_result(node),
             )
             if self.mod.is_test and node.name.startswith("test"):
                 sym = self.mod.symbols[qual]
@@ -958,6 +960,7 @@ class _Collector(ast.NodeVisitor):
         if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "__all__":
             self.mod.dunder_all_partial = True
         site = pyfacts.call_site(node)
+        site.result_use = self.result_uses.get(id(node), "")
         if self.call_error_depth:
             site.expects_error = True
         if isinstance(func, ast.Attribute) and (typ := self._receiver_type(func.value)):
@@ -1088,6 +1091,7 @@ def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Mo
             mod.parse_error_line = exc.lineno or 0
         return mod
     collector = _Collector(mod)
+    collector.result_uses = pyfacts.result_uses(tree)
     collector.envs.append(pyfacts.local_types(None, tree.body))
     collector.guards.append(pyfacts.guarded_members([n for n in tree.body if not isinstance(n, _SCOPES)]))
     collector._docstring_markers(tree)

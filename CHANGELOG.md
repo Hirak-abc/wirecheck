@@ -6,6 +6,8 @@
 - WC101 and WC103 check the code cells of changed Jupyter notebooks and show the cell and its line (#279). The other
   rules do not read notebooks yet. New Claude Code hooks also run after `NotebookEdit`; for a hook you already have, add
   it to the `matcher`.
+- WC202 reports old calls that do not await a function that became async, and calls that still await one that no longer
+  is (#236).
 
 **Fewer false alarms**
 - WC103 knows that `from app import Net` gives a class when `app/__init__.py` imports it from `Net.py` (#279).
