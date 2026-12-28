@@ -171,6 +171,17 @@ PYTEST_MODULE_SKIP = "module: pytest.skip"
 SKIP_IN_IF = "if: "  # prefix of a skip in a test body that depends on a condition
 
 
+def is_super_call(node: ast.AST | None) -> bool:
+    """A bare `super()`; the form with arguments may start at any class."""
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "super"
+        and not node.args
+        and not node.keywords
+    )
+
+
 def dotted(node: ast.AST | None) -> str:
     if isinstance(node, ast.Name):
         return node.id
@@ -1306,7 +1317,7 @@ def guarded_members(nodes: list[ast.stmt]) -> set[tuple[str, str]]:
             if node.func.id == "hasattr" or (node.func.id == "getattr" and len(node.args) >= 3):
                 attr = node.args[1]
                 if isinstance(attr, ast.Constant) and isinstance(attr.value, str):
-                    receiver = dotted(node.args[0])
+                    receiver = "super()" if is_super_call(node.args[0]) else dotted(node.args[0])
                     if receiver:
                         out.add((receiver, attr.value))
     return out
@@ -1621,16 +1632,25 @@ def custom_test_env_key(node: ast.AST) -> ast.Constant | None:
     return None
 
 
+_TEST_MODULE_NAMES = frozenset({"pytest", "_pytest", "unittest", "nose"})
+
+
 def is_test_special_case(node: ast.AST) -> bool:
-    """`os.environ.get("PYTEST_CURRENT_TEST")`, `"pytest" in sys.modules` and friends."""
+    """`os.environ.get("PYTEST_CURRENT_TEST")`, `"pytest" in sys.modules`, `sys.modules.get("pytest")` and friends."""
     if isinstance(node, ast.Constant) and node.value in PYTEST_ENV_VARS:
         return True
+    if isinstance(node, ast.Call):
+        func_name = dotted(node.func)
+        if func_name.endswith("sys.modules.get") or func_name == "modules.get":
+            key = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "key"), None)
+            if isinstance(key, ast.Constant) and isinstance(key.value, str) and key.value in _TEST_MODULE_NAMES:
+                return True
     if isinstance(node, ast.Compare):
         consts = {
             n.value for n in [node.left, *node.comparators] if isinstance(n, ast.Constant) and isinstance(n.value, str)
         }
         attrs = {dotted(n) for n in [node.left, *node.comparators]}
-        if consts & {"pytest", "_pytest", "unittest", "nose"} and any(
+        if consts & _TEST_MODULE_NAMES and any(
             a.endswith(("sys.modules", "sys.argv")) or a in ("modules", "argv") for a in attrs if a
         ):
             return True
