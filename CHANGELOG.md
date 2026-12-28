@@ -6,6 +6,13 @@
 - WC101 checks the code cells of changed Jupyter notebooks and shows the cell and its line (#279). The other rules do
   not read notebooks yet. New Claude Code hooks also run after `NotebookEdit`; for a hook you already have, add it to the
   `matcher`.
+
+## 0.6.0 (2026-12-28)
+
+**New**
+- `wirecheck uninstall` takes the agent hooks out again (#286).
+- More claims in an agent's report are checked: a dependency was updated to a version (#359), no dependency was added
+  (#355), a command line option was added (#366).
 - WC202 warns about an old call that passes parameters by position after they changed places (#260).
 - `# wirecheck: ignore-file` before the first statement silences a whole file, `# wirecheck: ignore-file[WC104]` only
   the named rules (#213).
@@ -26,6 +33,16 @@
   check (#218).
 
 **Fewer false alarms**
+- WC104 leaves a name alone that `except NameError` guards, such as `get_ipython()` in a notebook check (#377).
+- WC102 knows 18 more import names that differ from the package name (#374), reads a file reached with `-r` whatever its name
+  (#368), and allows `setuptools`, `pkg_resources` and `wheel` in `setup.py` (#280).
+- WC302 finds module names in systemd units and crontabs (#370) and handler paths such as `app/worker.main` in YAML and
+  JSON (#341).
+- Claims: an absolute path to a changed file (#373), a doctest as a test (#363), test counts in more frameworks (#348),
+  the results of bun, RSpec, CTest and Swift (#375), and files written with redirects, heredocs or `tee` (#229).
+- Environment and distribution folders inside the project are left out by default (#216).
+- WC103, WC201 and WC203 know that a parameter, a local variable or a new value hides an import of the same name.
+  Before, `config.debug` in `def f(config):` was looked up in the imported module `config`.
 - WC101 knows modules that git ignores on Windows too, such as a generated `_version.py` (#225).
 - WC102 reads `tox.ini` and `noxfile.py` (#210), more names for conda files such as `environment-dev.yml`, and
   `dependencies: [a, b]` on one line (#208).
@@ -33,6 +50,15 @@
 - WC402 leaves an old TODO alone that only moved, in the same file or to another one (#220).
 
 **Catches more**
+- WC100 finds merge conflict markers in files that are not Python (#364).
+- WC102 says that a module left the standard library (#353), or is too new for `requires-python` (#362).
+- WC202 finds the old callers when a method becomes a property (#281), a property becomes a method (#352), or a class
+  method becomes a normal method (#371).
+- WC203 finds a Dockerfile, workflow or entry point that still starts a removed file (#372).
+- WC401 finds functions that only say that they are not implemented (#282).
+- WC402 finds a `breakpoint()` or `set_trace()` left in the code (#365) and more phrases for unfinished work (#356).
+- WC403 finds a test that asserts on its own monkeypatch (#351). WC404 finds code that reads a custom test flag (#358).
+- Claims: a partial test run behind `uvx` and `bash -c` no longer counts as a full run (#354).
 - WC105 reports an assignment to a property that has no setter, such as `cart.vat = 0` (#320).
 - WC201 finds a wrong field name in `dataclasses.replace(...)` and in `_replace(...)` of a `NamedTuple` (#212).
 - WC203 finds a removed or renamed name that `__all__` of its module still lists (#226).
@@ -42,8 +68,13 @@
 - A normal comment no longer backs the claim that docstrings were added (#207).
 - Claims about more kinds of files are checked, such as `.vue`, `.svelte`, `.ipynb`, `.tf`, `.csv` and `.env.example`
   (#224).
+- Claims such as "ruff passes", "mypy is clean" or "no type errors" are compared with the session: did the tool run
+  after the last edit, and did it report errors (#274)?
 
-Thanks to @osamaPY, @moaedsamer, @Viraj-Anand, @KaranDev316, @om-kulkarni1281 and @IamWasee for these pull requests.
+Thanks to @osamaPY, @moaedsamer, @Viraj-Anand, @KaranDev316, @om-kulkarni1281, @IamWasee, @manishtiwari2,
+@kunalraha-ai, @Anuradhatiwari01, @mourya-2007, @Hirak-abc, @A2wkiller, @Jakmaroli, @praveshjainnn, @Raahym,
+@developerarhan, @prathmeshdatarv16-del, @PushkarSingh20, @Uk4g, @v3ravani, @hishamalfatish, @volkan-creator,
+@ShashankS1011, @armit26, @emanbedeir0, @llnzfr and @tanishq-byte for these pull requests.
 
 ## 0.5.0 (2026-12-25)
 

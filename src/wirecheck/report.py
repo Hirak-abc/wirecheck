@@ -90,7 +90,7 @@ def summary_line(result: Any) -> str:
     where = f"{files} file{'s' if files != 1 else ''} checked in {dur:.2f}s"
     if not any(c.values()):
         if not files and not getattr(result, "claim_verdicts", None) and not result.stats.get("deleted_files"):
-            return "wirecheck: no findings, because no Python file changed (to check commits, use --base)"
+            return "wirecheck: no findings, because no Python file changed (to check your last commits: wirecheck check --base HEAD~5)"
         return f"wirecheck: no findings ({where})"
     parts = ", ".join(_plural(c[s.value], s.value) for s in _SEVERITY_ORDER)
     return f"wirecheck: {parts} ({where})"

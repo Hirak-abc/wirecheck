@@ -40,9 +40,20 @@ from .model import (
 )
 from .pyparse import parse_module
 
-_CONFIG_SUFFIXES = {".toml", ".cfg", ".ini", ".yaml", ".yml", ".json", ".conf", ".ipynb"}  # notebooks import code too
+_CONFIG_SUFFIXES = {
+    ".toml",
+    ".cfg",
+    ".ini",
+    ".yaml",
+    ".yml",
+    ".json",
+    ".conf",
+    ".ipynb",
+    ".service",
+    ".timer",
+}  # notebooks import code too; units and timers start a module
 _HANDLER_CONFIG_SUFFIXES = {".yaml", ".yml", ".json"}
-_CONFIG_NAMES = {"setup.cfg", "Procfile", "Dockerfile", "Makefile", "tox.ini"}
+_CONFIG_NAMES = {"setup.cfg", "Procfile", "Dockerfile", "Makefile", "tox.ini", "crontab"}
 # Matches start only at a word boundary and never backtrack, so long tokens (base64 in
 # recorded test fixtures, minified JSON) cost linear time instead of quadratic.
 _CONFIG_IDENT_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z_][A-Za-z0-9_]*+(?:[.:][A-Za-z_][A-Za-z0-9_]*+)+")
@@ -56,7 +67,7 @@ _NON_SYMBOL_EXTS = {
     "js", "json", "lock", "log", "md", "pdf", "png", "py", "pyc", "rst", "sh", "sql", "svg",
     "tar", "toml", "ts", "txt", "wasm", "xml", "yaml", "yml", "zip",
 }  # fmt: skip
-_CACHE_SCHEMA = 39
+_CACHE_SCHEMA = 41
 _MODULE_DUNDERS = {
     "__file__",
     "__name__",
@@ -975,6 +986,7 @@ def _module_from_dict(d: dict) -> Module:
     d["member_accesses"] = _Deferred(d["member_accesses"], _member_access)
     d["member_stores"] = _Deferred(d["member_stores"], _member_access)
     d["markers"] = [Marker(**mk) for mk in d["markers"]]
+    d["nameerror_guarded"] = {tuple(x) for x in d["nameerror_guarded"]}  # JSON turns tuples into lists
     for key in _SET_FIELDS:
         d[key] = set(d[key])
     d["exports"] = {k: (v[0], v[1]) for k, v in d.get("exports", {}).items()}

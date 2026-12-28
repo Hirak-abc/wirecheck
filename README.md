@@ -15,6 +15,7 @@ No model calls, no API key, no dependencies. Your code is parsed, never executed
 | watch it catch a mistake | `uvx wirecheck demo` |
 | know how often your agent really tested its work | `uvx wirecheck` |
 | check your uncommitted changes | `uvx wirecheck check` |
+| check your last five commits | `uvx wirecheck check --base HEAD~5` |
 | stop Claude Code from finishing with errors | `pip install wirecheck`, then `wirecheck install claude` |
 
 Python 3.11+ and Git.
@@ -156,6 +157,9 @@ The Claude Code hook compares the claim with what ran in the session.
 | No test command ran at all | `contradicted` | blocks |
 | A subagent, an unknown script or cut-off output | `unknown` | none |
 
+"ruff passes", "`mypy` is clean", "lint passes" and "no type errors" are compared with the session in the same way.
+Other linters and type checkers give `unknown`, and so does a run on single files.
+
 It sees one session log. An edit made in your editor or a custom wrapper can escape it.
 Other claims ("added tests", "created `retry.py`", "no breaking changes") are checked against the diff with
 `wirecheck check --report summary.md`.
@@ -182,7 +186,7 @@ Add this to `.pre-commit-config.yaml` in your repository:
 ```yaml
 repos:
   - repo: https://github.com/NAMAN-VERMA-02/wirecheck
-    rev: v0.5.0
+    rev: v0.6.0
     hooks:
       - id: wirecheck
 ```

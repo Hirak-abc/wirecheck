@@ -1141,7 +1141,14 @@ def _names_exception(node: ast.expr | None, names: set[str]) -> bool:
 
 
 def _names_attribute_error(node: ast.expr | None) -> bool:
-    return _names_exception(node, {"AttributeError"})
+    """Check if an exception type or tuple contains AttributeError.
+
+    Matches the bare built-in ``AttributeError`` and the fully-qualified
+    ``builtins.AttributeError``. A custom exception named ``AttributeError`` from
+    another module is NOT treated as the built-in exception.
+    """
+    elts = node.elts if isinstance(node, ast.Tuple) else [node]
+    return any(dotted(e) in ("AttributeError", "builtins.AttributeError") for e in elts if e is not None)
 
 
 _ASSERTION_ERRORS = {"AssertionError", "Exception", "BaseException"}

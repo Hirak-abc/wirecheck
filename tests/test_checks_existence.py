@@ -402,6 +402,127 @@ def test_wc104_silent_for_other_scopes_when_names_can_be_injected(repo, header):
     assert not findings_for(repo.check(), "WC104")
 
 
+@pytest.mark.parametrize("handler", ["NameError", "(NameError, AttributeError)", "builtins.NameError"])
+def test_wc104_silent_for_a_name_guarded_by_name_error(repo, handler):
+    source = f"import builtins\n\n\ndef probe():\n    try:\n        return get_ipython()\n    except {handler}:\n        return misspeled\n"
+    repo.write({"app/api.py": source})
+    for _ in range(2):  # the second run reads the parse cache
+        (f,) = findings_for(repo.check(), "WC104")
+        assert "`misspeled`" in f.message
+
+
+@pytest.mark.parametrize("handler", ["Exception", "mymodule.NameError"])
+def test_wc104_other_handlers_do_not_guard_a_name(repo, handler):
+    source = f"import mymodule\n\ntry:\n    x = misspeled\nexcept {handler}:\n    x = None\n"
+    repo.write({"app/api.py": source})
+    (f,) = findings_for(repo.check(), "WC104")
+    assert "`misspeled`" in f.message
+
+
+# A name that a function binds itself is not the module of that name.
+@pytest.mark.parametrize(
+    "body",
+    [
+        "def f(config):\n    config.load(1)\n    return config.debug\n",
+        "def f(rows):\n    key, config = rows[0]\n    config.load(1)\n    return config.debug\n",
+        "def f(rows):\n    for config in rows:\n        config.load(config.debug)\n",
+        "def f(rows):\n    return [config.load(config.debug) for config in rows]\n",
+        "def f(path):\n    with open(path) as config:\n        config.load(config.debug)\n",
+        "def f(config):\n    def inner():\n        config.load(1)\n        return config.debug\n\n    return inner\n",
+        "def f():\n    try:\n        return 1\n    except ValueError as config:\n        return config.debug\n",
+        "def f(load):\n    return load(1)\n",
+        "config = config.load()\n\n\ndef f():\n    config.load(1)\n    return config.debug\n",
+        "for config in ():\n    print(config.debug)\n",
+    ],
+)
+def test_a_local_name_hides_the_import(repo, body):
+    repo.write({"app/__init__.py": "", "app/config.py": "def load():\n    return 1\n"}).commit()
+    repo.write({"app/use.py": "from app import config\nfrom app.config import load\n\n\n" + body})
+    for _ in range(2):  # the second run reads the parse cache
+        assert not {"WC103", "WC201"} & set(repo.rules())
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "from app import config\n\n\ndef f():\n    config.load(1)\n    return config.debug\n",
+        "from app import config\n\n\ndef g(config):\n    return config\n\n\ndef f():\n    config.load(1)\n    return config.debug\n",
+        "def f():\n    from app import config\n\n    config.load(1)\n    return config.debug\n",
+        "def f():\n    try:\n        return 1\n    except ValueError as exc:\n        from app import config\n\n        config.load(1)\n        return config.debug, exc\n",
+        "from app import config\n\n\nclass A:\n    config = 1\n\n    def f(self):\n        config.load(1)\n        return config.debug\n",
+    ],
+    ids=["plain", "hidden elsewhere", "local import", "import in a handler", "class attribute"],
+)
+def test_the_import_is_still_checked_where_nothing_hides_it(repo, body):
+    repo.write({"app/__init__.py": "", "app/config.py": "def load():\n    return 1\n"}).commit()
+    repo.write({"app/use.py": body})
+    assert {"WC103", "WC201"} <= set(repo.rules())
+
+
+# New tests for WC105 attribute error suppression
+def test_wc105_silent_for_builtins_attribute_error(repo):
+    """Qualified `except builtins.AttributeError` should suppress WC105."""
+    repo.write(
+        {
+            "app/e.py": "class M:\n    def send(self):\n        return 1\n",
+            "app/u.py": """
+                import builtins
+
+                from app.e import M
+
+                def g(m: M):
+                    try:
+                        m.nope()
+                    except builtins.AttributeError:
+                        pass
+            """,
+        }
+    )
+    assert not findings_for(repo.check(), "WC105")
+
+
+def test_wc105_custom_module_attribute_error_does_not_suppress(repo):
+    """A custom exception named AttributeError from another module must NOT suppress WC105."""
+    repo.write(
+        {
+            "app/e.py": "class M:\n    def send(self):\n        return 1\n",
+            "app/u.py": """
+                import mymodule
+
+                from app.e import M
+
+                def g(m: M):
+                    try:
+                        m.nope()
+                    except mymodule.AttributeError:
+                        pass
+            """,
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC105")
+    assert "`m.nope`" in f.message
+
+
+def test_wc105_contextlib_suppress_builtins_attribute_error(repo):
+    """contextlib.suppress(builtins.AttributeError) should suppress WC105."""
+    repo.write(
+        {
+            "app/e.py": "class M:\n    def send(self):\n        return 1\n",
+            "app/u.py": """
+                import contextlib
+                import builtins
+
+                from app.e import M
+
+                def g(m: M):
+                    with contextlib.suppress(builtins.AttributeError):
+                        m.nope()
+            """,
+        }
+    )
+    assert not findings_for(repo.check(), "WC105")
+
+
 # WC105 ------------------------------------------------------------------------------
 def test_wc105_hallucinated_method_on_typed_attribute(repo):
     repo.write(

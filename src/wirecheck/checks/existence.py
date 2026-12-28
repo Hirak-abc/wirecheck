@@ -545,6 +545,8 @@ def undefined_names(ctx: CheckContext) -> Iterator[Finding]:
         for use in loads:
             if use.name in reported or not ctx.is_new_line(m, use.line):
                 continue
+            if (use.name, use.line) in m.nameerror_guarded:
+                continue
             reported.add(use.name)
             if isinstance(use, HiddenUse):
                 yield finding(
